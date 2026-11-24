@@ -22,6 +22,8 @@ RepoAgent 是一个在本地运行的代码仓库问答工具。添加公开 Git
 
 参数、分页和证据边界见[工具协议v17](TOOL-CONTRACT.md)。
 
+此分支包含 OaK 本体、实体导航与组合查证的实验入口。见 [OaK 使用说明](scripts/oak/README.md)。
+
 使用独立数据目录work/web-snapshot-0.14.5，不加载旧公开版数据库。凭据和数据不随源码交付。
 
 ## 可以用它做什么

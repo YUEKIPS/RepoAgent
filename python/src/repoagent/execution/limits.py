@@ -9,7 +9,7 @@ class Limits(StrictModel):
     """任务默认值与服务器保护上限分开，前端可在范围内上下调整。"""
 
     max_model_requests: int = Field(default=20, ge=1, le=100)
-    max_tool_calls: int = Field(default=20, ge=1, le=100)
+    max_tool_calls: int | None = Field(default=20, ge=1, le=100)
     deadline_seconds: float | None = Field(default=None, gt=0, le=1800)
     max_input_estimate: int = Field(default=4000000, ge=1, le=16000000)
     context_window_tokens: int | None = Field(default=None, ge=1024)
@@ -48,6 +48,12 @@ class Limits(StrictModel):
                 "Function output limits require a known stage and positive integer"
             )
         return self
+
+    def tool_budget_exhausted(self, calls: int) -> bool:
+        return self.max_tool_calls is not None and calls >= self.max_tool_calls
+
+    def remaining_tool_calls(self, calls: int) -> int | None:
+        return None if self.max_tool_calls is None else self.max_tool_calls - calls
 
     def output_for(self, stage: str) -> int | None:
         """阶段覆盖→通用请求→功能配置→自动；act也可能直接给出最终回答。"""

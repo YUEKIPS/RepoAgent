@@ -1,0 +1,32 @@
+{
+  "schema": {
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-v4-pro",
+    "key_env": "EVAL_OAK_SCHEMA_API_KEY"
+  },
+  "extraction": {
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-flash",
+    "key_env": "EVAL_OAK_EXTRACTION_API_KEY"
+  },
+  "answer": {
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-flash",
+    "key_env": "EVAL_OAK_ANSWER_API_KEY"
+  },
+  "judge": {
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-flash",
+    "key_env": "EVAL_OAK_JUDGE_API_KEY"
+  },
+  "composition": {
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-flash",
+    "key_env": "EVAL_OAK_SCHEMA_API_KEY"
+  },
+  "baseline_answer": {
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-flash",
+    "key_env": "EVAL_REPOAGENT_API_KEY"
+  }
+}
