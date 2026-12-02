@@ -79,7 +79,7 @@ def _span(node, language):
     return first
 
 
-def parse_declarations(source: bytes, path: str, language: str) -> ParseResult:
+def parse_declarations(source: bytes, path: str, language: str, *, capture=None) -> ParseResult:
     if len(source) > MAX_FILE_BYTES:
         raise ValueError("Source exceeds the 1 MiB file limit")
     raw = source.decode("utf-8-sig").encode("utf-8")
@@ -93,6 +93,7 @@ def parse_declarations(source: bytes, path: str, language: str) -> ParseResult:
     tree = parser.parse(raw)
     cursor, scopes, finished = tree.walk(), [(None, None)], False
     symbols, known_types = [], set()
+    spans = []
     while not finished:
         node = cursor.node
         owner, scope_kind = scopes[-1]
@@ -148,6 +149,8 @@ def parse_declarations(source: bytes, path: str, language: str) -> ParseResult:
             symbols.append(Symbol(symbol_id=sha256(identity.encode()).hexdigest()[:24], path=path,
                 kind=kind, name=name, owner=symbol_owner, start_line=first.start_point.row+1,
                 end_line=max(first.start_point.row+1, end.end_point.row+bool(end.end_point.column))))
+            if capture is not None:
+                spans.append((node, first, end))
             if kind in CONTAINERS or kind in CALLABLES:
                 child_scope = (_join(symbol_owner, name.replace("\\", ".")), kind)
                 if kind in CONTAINERS - {"namespace", "module"}:
@@ -160,6 +163,8 @@ def parse_declarations(source: bytes, path: str, language: str) -> ParseResult:
                 finished = True
                 break
             scopes.pop()
+    if capture is not None:
+        capture(tree, language, spans)
     return ParseResult(path=path, content_sha256=sha256(source).hexdigest(), symbols=symbols,
                        parse_status="syntax_error" if tree.root_node.has_error else "parsed",
                        warnings=["Syntax errors detected; symbol coverage is incomplete."] if tree.root_node.has_error else [])

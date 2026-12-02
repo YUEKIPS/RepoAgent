@@ -18,12 +18,18 @@ class LanguageSpec:
     packages: tuple[str, ...]
 
 
-def _header(source, path):
-    cpp = parse_declarations(source, path, "cpp")
+def _header(source, path, *, capture=None):
+    c_capture, cpp_capture = [], []
+    cpp = parse_declarations(source, path, "cpp", capture=(lambda *args: cpp_capture.extend(args)) if capture else None)
     if cpp.parse_status == "parsed":
+        if cpp_capture:
+            capture(*cpp_capture)
         cpp.warnings.append("Header indexed with C++ syntax; actual compile language is not inferred.")
         return cpp
-    c = parse_declarations(source, path, "c")
+    c = parse_declarations(source, path, "c", capture=(lambda *args: c_capture.extend(args)) if capture else None)
+    selected = cpp_capture if c.parse_status == "unavailable" else c_capture
+    if selected:
+        capture(*selected)
     if c.parse_status == "parsed":
         c.warnings.append("Header indexed with C syntax; actual compile language is not inferred.")
         return c
@@ -69,5 +75,5 @@ def parser_versions():
     return versions | {"index_policy": INDEX_POLICY}
 
 
-def parse_source(source: bytes, path: str, language: str):
-    return SPECS[language].parser(source, path)
+def parse_source(source: bytes, path: str, language: str, *, capture=None):
+    return SPECS[language].parser(source, path, capture=capture)

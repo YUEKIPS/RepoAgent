@@ -49,7 +49,7 @@ def can_follow_up(review, finalization_reason, limits, usage):
         and limits.content_review_followup_models >= 2
         and limits.content_review_followup_tools > 0
         and limits.max_model_requests - usage.model_requests >= 2
-        and usage.tool_calls < limits.max_tool_calls
+        and not limits.tool_budget_exhausted(usage.tool_calls)
     )
 
 

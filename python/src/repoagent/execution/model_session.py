@@ -159,9 +159,13 @@ class ModelSession:
         if prepared.configuration_id != self.generation_id:
             raise ModelServiceError(code="model_configuration_mismatch")
         policy = getattr(self.adapter, "cache_policy", None)
+        if request.cite_by_id and not self.simulated:
+            from repoagent.models.cache_context import CachePolicy
+
+            policy = CachePolicy(tail=True, history=True, evidence=True)
         positions = None
         projection_metadata = None
-        if policy and policy.enabled:
+        if policy and policy.enabled and not (request.cite_by_id and self.simulated):
             from repoagent.models.cache_context import render
             payload, candidate = render(json.loads(prepared.payload), request, tuple(self._continuations), self._cache_context, policy)
             wire = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
@@ -209,6 +213,11 @@ class ModelSession:
         if self._continuations and not covered <= seen:
             raise ModelServiceError(code="continuation_compaction_incomplete")
         self._continuations = self._continuations[last_covered + 1:]
+        self._cache_context = {}
+
+    def reset_context(self):
+        """Start a compacted request history without changing task usage."""
+        self._continuations.clear()
         self._cache_context = {}
 
     def _validate(self, prepared):

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from repoagent.models.config import ModelConfigSnapshot
+from repoagent.models.factory import load_model_credential
 from repoagent.repositories.github import GitHubClient
 from repoagent.repositories.sources import load_token
 from repoagent.web.lease import DirectoryLease
@@ -59,22 +60,7 @@ def main(argv=None):
             )
             key_env = snapshot.create_config().key_env
             if args.env_file:
-                # 只加载配置指定的变量，不执行.env、不加载其他变量，不回显值。
-                values = []
-                for line in args.env_file.read_text(encoding="utf-8-sig").splitlines():
-                    name, sep, value = line.strip().partition("=")
-                    if sep and name.strip() == key_env:
-                        value = value.strip()
-                        if (
-                            len(value) >= 2
-                            and value[0] == value[-1]
-                            and value[0] in "\"'"
-                        ):
-                            value = value[1:-1]
-                        values.append(value)
-                if len(values) != 1 or not values[0]:
-                    raise ValueError("Missing or duplicate selected credential")
-                os.environ[key_env] = values[0]
+                os.environ[key_env] = load_model_credential(key_env, args.env_file)
             keys = (os.environ.get(key_env, ""),)
         if args.github_env_file and not args.github_token_env:
             raise ValueError("GitHub env file requires explicit selected variable")

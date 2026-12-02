@@ -22,6 +22,9 @@ class ContextBuild:
 
 
 class ContextBuilder:
+    def __init__(self, *, retrieval_guidance=""):
+        self.retrieval_guidance = retrieval_guidance
+
     def build(
         self,
         *,
@@ -77,6 +80,8 @@ class ContextBuilder:
             repair_feedback["constraints"] = patch_constraints(Answer.model_validate(repair_feedback["candidate"]), repair_feedback["issues"], selected)
         if force_no_tools or minimal:
             can_use_tools = False
+        if can_use_tools and self.retrieval_guidance:
+            instruction += "\n\n" + self.retrieval_guidance
         message = ModelRequest(
             source_capabilities=source_capabilities or {},
             investigation=state.investigation.model_dump(),
@@ -105,7 +110,7 @@ class ContextBuilder:
             if stage == "act" and not patch_mode
             else [],
             remaining_model_requests=limits.max_model_requests - usage.model_requests,
-            remaining_tool_calls=limits.max_tool_calls - usage.tool_calls,
+            remaining_tool_calls=limits.remaining_tool_calls(usage.tool_calls),
         ).model_copy(deep=True)
         message.cold_evidence_next_cursor = evidence_manager.catalog_next_cursor if evidence_manager else None
         if conversation_session and not patch_mode and not minimal:

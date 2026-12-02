@@ -1,0 +1,431 @@
+"""Offline acceptance for the fixed-source graph investigation candidate."""
+
+from contextlib import closing
+from struct import pack
+
+import pytest
+from repoagent.graph_v3.bindings import Project
+from repoagent.graph_v3.explore import MAX_BYTES
+from repoagent.graph_v3.index import build, json_text, metadata
+from repoagent.graph_v3.session import InvestigationSession
+from repoagent.graph_v3.source import git, open_readonly, prepare
+from repoagent.graph_v3.syntax import extract, split_ranges
+from repoagent.graph_v3.tools import Investigation
+from repoagent.graph_v3.vector import build_vectors
+from repoagent.snapshots.languages import language_for
+
+PYTHON = {
+    "checkout.py": "from auth import validate as check\n\ndef entry():\n    submit()\n\n"
+    "def submit():\n    check()\n    check()\n",
+    "auth.py": "def validate():\n    raise ValueError('库存不足')\n",
+}
+
+LANGUAGES = {
+    "python": (PYTHON, "checkout.py", "auth.py"),
+    "java": (
+        {
+            "Checkout.java": "package shop; class Checkout { void submit() { Auth.validate(); } }",
+            "Auth.java": "package shop; class Auth { static void validate() {} }",
+        },
+        "Checkout.java",
+        "Auth.java",
+    ),
+    "javascript": (
+        {
+            "checkout.js": "import { validate as check } from './auth.js'; export function submit() { check(); }",
+            "auth.js": "export function validate() {}",
+        },
+        "checkout.js",
+        "auth.js",
+    ),
+    "typescript": (
+        {
+            "checkout.ts": "import { validate as check } from './auth'; export function submit(): void { check(); }",
+            "auth.ts": "export function validate(): void {}",
+        },
+        "checkout.ts",
+        "auth.ts",
+    ),
+    "tsx": (
+        {
+            "checkout.tsx": "import { validate as check } from './auth'; export function submit(): void { check(); }",
+            "auth.tsx": "export function validate(): void {}",
+        },
+        "checkout.tsx",
+        "auth.tsx",
+    ),
+    "go": (
+        {
+            "checkout.go": 'package main\nimport checks "example.org/shop/auth"\nfunc submit(){ checks.Validate() }',
+            "auth/check.go": "package auth\nfunc Validate() {}",
+        },
+        "checkout.go",
+        "auth/check.go",
+    ),
+    "csharp": (
+        {
+            "Checkout.cs": "using Check = Shop.Auth; namespace Client; class Checkout { void Submit() { Check.Validate(); } }",
+            "Auth.cs": "namespace Shop; public class Auth { public static void Validate() {} }",
+        },
+        "Checkout.cs",
+        "Auth.cs",
+    ),
+    "c": (
+        {
+            "checkout.c": '#include "auth.h"\nvoid submit(void){ validate(); }\n',
+            "auth.h": "void validate(void);\n",
+            "auth.c": '#include "auth.h"\nvoid validate(void) {}\n',
+        },
+        "checkout.c",
+        "auth.c",
+    ),
+    "cpp": (
+        {
+            "checkout.cpp": '#include "auth.hpp"\nvoid submit(){ shop::validate(); }\n',
+            "auth.hpp": "namespace shop { void validate(); }\n",
+            "auth.cpp": '#include "auth.hpp"\nnamespace shop { void validate() {} }\n',
+        },
+        "checkout.cpp",
+        "auth.cpp",
+    ),
+    "rust": (
+        {
+            "src/main.rs": "mod auth;\nuse crate::auth::validate as check;\nfn submit() { check(); }",
+            "src/auth.rs": "pub fn validate() {}",
+        },
+        "src/main.rs",
+        "src/auth.rs",
+    ),
+    "php": (
+        {
+            "checkout.php": "<?php namespace Client; use function Shop\\validate as check; function submit() { check(); }",
+            "auth.php": "<?php namespace Shop; function validate() {}",
+        },
+        "checkout.php",
+        "auth.php",
+    ),
+}
+
+
+def commit(repo, files):
+    for path, content in files.items():
+        target = repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content.encode() if isinstance(content, str) else content)
+    git(repo, "add", "-A")
+    git(
+        repo,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "commit",
+        "-qm",
+        "fixture",
+    )
+    return git(repo, "rev-parse", "HEAD").decode().strip()
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_language_capture_and_binding(language, tmp_path):
+    files, caller, callee = LANGUAGES[language]
+    facts = {
+        path: extract(path, content.encode(), language_for(path))
+        for path, content in files.items()
+    }
+    counts = {
+        path: (len(content.encode()), content.count("\n") + 1)
+        for path, content in files.items()
+    }
+    project = Project(
+        "fixture", facts, counts, {"": "example.org/shop"} if language == "go" else {}
+    )
+    assert all(item.parses == 1 and item.state == "parsed" for item in facts.values())
+    bound = [
+        project.resolve(caller, ref)
+        for ref in facts[caller].references
+        if ref.kind == "CALLS"
+    ]
+    assert any(
+        len(hit.targets) == 1 and hit.targets[0].path == callee for hit in bound
+    ), (facts, bound)
+    assert all(
+        position.span.end <= counts[path][0]
+        for path, item in facts.items()
+        for position in item.definitions + item.references
+    )
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    if language == "go":
+        files = files | {"go.mod": "module example.org/shop\n"}
+    snapshot = prepare(data, repo, commit(repo, files))
+    build(data, snapshot)
+    with closing(Investigation(data, snapshot)) as inv:
+        definition = inv.find_definitions(path=caller)["items"]
+        submit = next(node for node in definition if node["name"].lower() == "submit")
+        query = inv.query_relations(submit["symbol_id"], kinds=["CALLS"])
+        targets = {
+            node["symbol_id"] for node in query["definitions"] if node["path"] == callee
+        }
+        assert any(edge["target"] in targets for edge in query["relations"]), query
+
+
+def test_chunks_keep_utf8_boundaries_and_ranges():
+    raw = ("函数😀\n" + "字" * 3000 + "\n").encode()
+    for ranges in (split_ranges(raw), split_ranges(raw, fixed=True)):
+        assert ranges[0][0] == 0 and ranges[-1][1] == len(raw)
+        assert all(0 < b - a <= 2500 and raw[a:b].decode() for a, b in ranges)
+        assert all(
+            0 <= end - start <= 300 for (_, end), (start, _) in zip(ranges, ranges[1:])
+        )
+
+
+def test_fixed_source_graph_tools_and_sessions(tmp_path):
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    first = commit(
+        repo,
+        PYTHON
+        | {
+            "docs/guide.md": "inventory rules\n",
+            "long.txt": "x" * 45000 + "终点\n",
+            "mixed.txt": b"\xff\xfe" + "一\r\n二\r三\n".encode("utf-16-le"),
+            "object.dat": b"\0\x01binary",
+            "large.dat": b"x" * (1024 * 1024 + 1),
+            "data.pointer": "version https://git-lfs.github.com/spec/v1\noid sha256:aa\nsize 40\n",
+        },
+    )
+    snapshot = prepare(data, repo, first)
+    with closing(Investigation(data, snapshot)) as cold:
+        assert cold.coverage() == "index_not_ready"
+        assert (
+            cold.read_lines([dict(path="mixed.txt", start_line=2, end_line=3)])[
+                "items"
+            ][0]["text"]
+            == "二\n三\n"
+        )
+        assert cold.list_files(path="large.dat")["items"][0]["state"] == "oversize"
+        assert (
+            cold.list_files(path="data.pointer")["items"][0]["state"] == "lfs_pointer"
+        )
+    next_commit = commit(repo, {"auth.py": "def replacement():\n    return None\n"})
+    assert next_commit != first
+    graph = build(data, snapshot)
+    assert graph.is_file()
+    assert build(data, snapshot) == graph
+    with closing(Investigation(data, snapshot)) as inv:
+        with closing(InvestigationSession(data, inv, "demo")) as session:
+            assert set(session.registry.names()) == {
+                "list_files",
+                "find_text",
+                "find_definitions",
+                "query_relations",
+                "read_lines",
+                "explore_behavior",
+            }
+            report = session.call("find_text", {"text": "库存不足"}, "error-location")
+            assert report["ok"] and report["result"]["items"][0]["line"] == 2
+            assert (
+                session.call("find_text", {"text": "库存不足"}, "error-location")
+                == report
+            )
+            located = session.call("find_definitions", {"path": "auth.py", "line": 2})[
+                "result"
+            ]["items"][0]
+            assert located["qualified_name"] == "auth.validate"
+            relations = session.call(
+                "query_relations",
+                {
+                    "symbol_id": located["symbol_id"],
+                    "kinds": ["CALLS"],
+                    "direction": "in",
+                    "max_depth": 3,
+                },
+            )["result"]
+            assert [edge["depth"] for edge in relations["relations"]] == [1, 1, 2]
+            assert relations["relations"][0]["binding_basis"]["line"] == 1
+            assert any(node["name"] == "entry" for node in relations["definitions"])
+            exact = inv.explore_behavior("submit check", [], [], "")
+            assert len(json_text(exact).encode()) <= MAX_BYTES
+            assert exact["windows"]
+            assert inv.read_lines(
+                [{"path": "auth.py", "start_line": 2, "end_line": 2}]
+            )["items"][0]["text"].endswith("库存不足')\n")
+            request = {"path": "long.txt", "start_line": 1, "end_line": 1}
+            pieces = []
+            while True:
+                read = inv.read_lines([request])["items"][0]
+                pieces.append(read["text"])
+                if not read["next_cursor"]:
+                    break
+                request["cursor"] = read["next_cursor"]
+            assert "".join(pieces) == "x" * 45000 + "终点\n"
+            assert session.call("list_files", {"path": "../escape"})["error"][
+                "recoverable"
+            ]
+            assert not session.call("find_text", {"text": ""})["ok"]
+        with closing(InvestigationSession(data, inv, "demo")) as recovered:
+            assert len(recovered.history()) == 5
+    replacement = prepare(data, repo, next_commit)
+    with closing(Investigation(data, replacement)) as inv:
+        with pytest.raises(
+            ValueError, match="checkpoint_source_or_tool_contract_mismatch"
+        ):
+            InvestigationSession(data, inv, "demo")
+    with closing(open_readonly(build(data, replacement))) as db:
+        assert metadata(db)["reused"] >= 1
+
+
+def test_branch_ambiguity_and_scope_shadowing():
+    files = {
+        "auth.py": b"def validate(): pass\ndef validate(code): pass\n",
+        "checkout.py": b"from auth import validate as check\n"
+        b"def ambiguous(): check()\ndef shadow(check): check()\n",
+    }
+    facts = {path: extract(path, source, "python") for path, source in files.items()}
+    project = Project(
+        "fixture",
+        facts,
+        {p: (len(v), v.count(b"\n") + 1) for p, v in files.items()},
+        {},
+    )
+    ambiguous, shadowed = [
+        project.resolve("checkout.py", ref)
+        for ref in facts["checkout.py"].references
+        if ref.kind == "CALLS"
+    ]
+    assert len(ambiguous.targets) == 2
+    assert not shadowed.targets and shadowed.reason == "shadowed_or_dynamic"
+
+
+def test_git_special_entries_and_interrupted_publication(tmp_path):
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    first = commit(repo, PYTHON)
+    link = git(repo, "hash-object", "-w", "--stdin", data=b"auth.py").decode().strip()
+    git(repo, "update-index", "--add", "--cacheinfo", f"120000,{link},link.py")
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{first},vendor")
+    git(
+        repo,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "commit",
+        "-qm",
+        "special",
+    )
+    current = prepare(data, repo)
+    with closing(Investigation(data, current)) as inv:
+        assert inv.list_files(path="link.py")["items"][0]["state"] == "symlink"
+        assert inv.list_files(path="vendor")["items"][0]["state"] == "submodule"
+
+    def cancel(state, _identity):
+        if state == "binding":
+            raise KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        build(data, current, progress=cancel)
+    assert not list((data / "indexes").glob("*.sqlite3"))
+    assert not list((data / "indexes").glob("*.building"))
+    build(data, current)
+    with (
+        closing(Investigation(data, current)) as inv,
+        closing(InvestigationSession(data, inv, "cancel")) as session,
+    ):
+
+        def interrupted(_call):
+            raise KeyboardInterrupt()
+
+        original = session.dispatcher.execute
+        session.dispatcher.execute = interrupted
+        with pytest.raises(KeyboardInterrupt):
+            session.call("list_files", {}, "interrupted")
+        assert session.history()[0]["state"] == "cancelled"
+        session.dispatcher.execute = original
+        assert session.call("list_files", {}, "interrupted")["ok"]
+        assert session.history()[0]["state"] == "settled"
+
+
+def test_vector_sidecar_scope_fallback_and_blob_reuse(tmp_path):
+    pytest.importorskip("sqlite_vec")
+
+    class TestModel:
+        dimension = 2
+        identity = "two-dimensional-test-vectors"
+
+        def embed(self, values, *, query=False):
+            return [
+                pack("<2f", 1, 0) if "inventory" in value else pack("<2f", 0, 1)
+                for value in values
+            ]
+
+    model = TestModel()
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    commit(
+        repo,
+        {
+            "docs/guide.md": "inventory availability\n",
+            "main.py": "def lookup(): pass\n",
+        },
+    )
+    first = prepare(data, repo)
+    graph = build(data, first)
+    with closing(Investigation(data, first, embedder=model)) as inv:
+        assert (
+            inv.explore_behavior("inventory")["retrieval"]["vector_state"]
+            == "not_ready"
+        )
+    build_vectors(data, graph, model)
+    with closing(Investigation(data, first, embedder=model)) as inv:
+        result = inv.explore_behavior("inventory", path="docs")
+        assert result["retrieval"]["vector_state"] == "ready"
+        assert result["candidates"][0]["path"] == "docs/guide.md"
+        assert len(json_text(result).encode()) <= MAX_BYTES
+    commit(repo, {"main.py": "def updated(): pass\n"})
+    second = prepare(data, repo)
+    vectors = build_vectors(data, build(data, second), model)
+    with closing(open_readonly(vectors)) as db:
+        stats = metadata(db)
+        assert stats["reused"] == stats["encoded"] == 1
+
+
+def test_export_visibility_and_inheritance():
+    files = {
+        "lib.ts": b"function hidden() {} export default function validate() {} "
+        b"export class Base {} export interface Contract {}",
+        "checkout.ts": b"import check, { Base, Contract, hidden } from './lib'; "
+        b"class Checkout extends Base implements Contract { "
+        b"submit() { check(); hidden(); } }",
+    }
+    facts = {name: extract(name, raw, "typescript") for name, raw in files.items()}
+    project = Project(
+        "fixture", facts, {name: (len(raw), 1) for name, raw in files.items()}, {}
+    )
+    resolved = {
+        ref.target: project.resolve("checkout.ts", ref)
+        for ref in facts["checkout.ts"].references
+        if ref.kind != "IMPORTS"
+    }
+    assert resolved["check"].targets[0].qualified == "lib.validate"
+    assert not resolved["hidden"].targets
+    assert [resolved[name].targets[0].qualified for name in ("Base", "Contract")] == [
+        "lib.Base",
+        "lib.Contract",
+    ]
+
+
+def test_implicit_receiver_and_reassignment():
+    raw = b"class A:\n    def helper(self): pass\n    def run(self): self.helper()\n    def alias(self):\n        self = other\n        self.helper()\n"
+    facts = extract("a.py", raw, "python")
+    project = Project("fixture", {"a.py": facts}, {"a.py": (len(raw), 7)}, {})
+    first, second = (
+        project.resolve("a.py", ref) for ref in facts.references if ref.kind == "CALLS"
+    )
+    assert first.targets[0].qualified == "a.A.helper"
+    assert not second.targets and second.reason == "shadowed_or_dynamic"

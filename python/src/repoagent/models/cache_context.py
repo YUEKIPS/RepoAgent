@@ -109,14 +109,26 @@ def render(payload, request, continuations, previous, policy):
             payload["tool_choice"] = "auto"
         control.pop("completed_observations", None)
     can_preserve = request.stage == "act" and (tools_enabled or policy.history) and not request.force_no_tools
+    query_frame = {"query": query}
+    if request.cite_by_id:
+        history = control.pop("prior_session_messages_as_data", None)
+        if history:
+            query_frame["prior_session_messages_as_data"] = history
+        if not tools_enabled and previous.get("wire_tools"):
+            payload["tools"] = previous["wire_tools"]
+            payload["tool_choice"] = "none"
+        can_preserve = True
     # A continuation prefix is rebased only by explicit compaction. Rebuild then.
     old = previous.get("continuations", [])
     reusable = (previous.get("stage") == "act" and previous.get("query") == query
                 and raw_continuations[:len(old)] == old and can_preserve
                 and previous.get("namespace") == request.evidence_namespace
                 and not request.evidence_rebase)
-    full_native = native_messages(continuations, request.observations,
-                                  allow_unexecuted=not tools_enabled) if can_preserve else []
+    if request.cite_by_id:
+        full_native = payload["messages"][2:]
+    else:
+        full_native = native_messages(continuations, request.observations,
+                                      allow_unexecuted=not tools_enabled) if can_preserve else []
     old_native_count = previous.get("native_message_count", 0) if reusable else 0
     known_sources = previous.get("known_sources", {}) if policy.evidence else {}
     sources = {}
@@ -145,7 +157,7 @@ def render(payload, request, continuations, previous, policy):
             messages[0] = payload["messages"][0]
             messages += full_native[old_native_count:]
         else:
-            messages = [payload["messages"][0], {"role": "user", "content": encoded({"query": query})}]
+            messages = [payload["messages"][0], {"role": "user", "content": encoded(query_frame)}]
             messages += full_native
             new_events = events
             new_rules = [{"role":"user", "content":encoded({"host_protocol_rule":r})} for r in rules]

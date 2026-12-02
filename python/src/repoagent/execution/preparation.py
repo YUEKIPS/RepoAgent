@@ -113,7 +113,7 @@ def read_initial_hits(
             )
             continue
         # 初始阶段不耗尽全部工具额度；未读候选在limitations中明确，Agent可继续调查。
-        if usage.tool_calls >= limits.max_tool_calls:
+        if limits.tool_budget_exhausted(usage.tool_calls):
             stop_retrieval("tool_calls")
             break
         if initial_reads >= limits.initial_max_reads:

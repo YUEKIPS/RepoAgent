@@ -24,7 +24,7 @@ DECLARATIONS = {
 }
 
 
-def parse_java(source: bytes, path: str) -> ParseResult:
+def parse_java(source: bytes, path: str, *, capture=None) -> ParseResult:
     """解析source字节并返回声明列表、行号、原始摘要及解析状态。
 
     参数path只用于来源展示和位置标识，调用方负责快照/路径边界。
@@ -45,6 +45,7 @@ def parse_java(source: bytes, path: str) -> ParseResult:
     tree = parser.parse(normalized)
     root = tree.root_node
     symbols = []
+    spans = []
     # 使用官方TreeCursor遍历，减少批量节点访问，配合本机验证过的依赖版本。
     # owners记录每层所属类型；不使用Python递归或缓存整批子节点。
     cursor = tree.walk()
@@ -79,6 +80,8 @@ def parse_java(source: bytes, path: str) -> ParseResult:
                         ),
                     )
                 )
+                if capture is not None:
+                    spans.append((node, node, node))
                 # 类型声明更新后代的 owner；方法和构造器不改变所属类型。
                 if node.type not in {
                     "method_declaration",
@@ -96,6 +99,8 @@ def parse_java(source: bytes, path: str) -> ParseResult:
                 break
             owners.pop()
     # 可以提取到符号不等于整个文件合法，必须单独检查语法错误标记。
+    if capture is not None:
+        capture(tree, "java", spans)
     return ParseResult(
         path=path,
         content_sha256=sha256(source).hexdigest(),

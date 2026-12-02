@@ -23,7 +23,7 @@ def answer_guidance(query: Query) -> str:
 
 def request_instruction(stage, query, state, usage, limits, finalization_reason, source_failure, repair_notice):
     can_use_tools = (stage == "act" and limits.max_model_requests - usage.model_requests > 1
-                     and usage.tool_calls < limits.max_tool_calls and finalization_reason is None)
+                     and not limits.tool_budget_exhausted(usage.tool_calls) and finalization_reason is None)
     instruction = INSTRUCTION
     if stage == "act":
         instruction += ACT_GUIDANCE if can_use_tools else FINAL_GUIDANCE

@@ -6,6 +6,7 @@ from repoagent.execution.contracts import (
     CitationPatch,
     ContentReview,
     ModelRequest,
+    ParagraphAnswer,
     Plan,
     SummaryResult,
     WireAnswer,
@@ -97,7 +98,19 @@ def build_payload(
     仅包含当前任务显式数据，证据附原始行号；不执行网络请求，也不保存跨任务会话。
     """
     # 规划只需要Plan契约；回答阶段才有Evidence/Claim/Citation的结构约束。
-    if request.stage == "review":
+    if request.cite_by_id:
+        schema = ParagraphAnswer.model_json_schema()
+        example = {
+            "answer_status": "answered",
+            "paragraphs": [{
+                "paragraph_id": "P1",
+                "markdown": "创建订单前，调用方先计算扣减后的库存。随后它直接返回创建结果，因此计算出的新库存没有写回。",
+                "evidence_ids": ["E1", "E2"],
+            }],
+            "limitations": [],
+        }
+        instruction = "Return native tool calls if permitted or this JSON object: "
+    elif request.stage == "review":
         schema = ContentReview.model_json_schema()
         example = {"candidate_revision": (request.review_input or {}).get("candidate_revision", "0" * 64),
                    "verdict": "ready", "concerns": [], "patch": None}
@@ -134,7 +147,8 @@ def build_payload(
         }
         instruction = (
             "For a final answer return JSON matching this entire response schema. "
-            "Citations contain only evidence_id, start_line, end_line and claim_ids; the host supplies source identity. "
+            "Citations contain only evidence_id, start_line, end_line and claim_ids; "
+            "the host supplies source identity. "
         )
     definitions = schema.pop("$defs", {})
     if definitions:
@@ -147,7 +161,7 @@ def build_payload(
         + "\nJSON example: "
         + encode(example)
     )
-    if request.stage == "act" and request.available_tools:
+    if request.stage == "act" and request.available_tools and not request.cite_by_id:
         # 工具轮保留完整工具schema，用简明回答契约替代重复的大段最终schema。
         # 纯作答轮仍提供完整Answer schema；所有响应仍经同一严格契约验证。
         system = request.instruction + (
@@ -158,11 +172,11 @@ def build_payload(
             '"limitations":[]}. For insufficient evidence set answer_status=insufficient_evidence. '
             "Do not repeat source identity fields or add a kind tag; use actual IDs and ranges, not placeholders. "
         )
-    if request.stage == "act" and request.available_tools:
+    if request.stage == "act" and request.available_tools and not request.cite_by_id:
         system += "\nCall native functions when more evidence is needed; do not invent tool calls inside JSON content."
-    elif request.stage == "act":
+    elif request.stage == "act" and not request.cite_by_id:
         system += "\nNo tools are available in this round. Return final JSON using the provided evidence."
-    if request.stage != "summary":
+    if request.stage != "summary" and not request.cite_by_id:
         system += source_answer_guidance(request)
         system += CITATION_BOUNDARY
     content = {
@@ -204,7 +218,10 @@ def build_payload(
     if request.observation_notes:
         content["previous_failure_summary"] = request.observation_notes
     if request.repair_feedback:
-        content["citation_repair"] = wire_feedback(request.repair_feedback)
+        content["citation_repair"] = (
+            request.repair_feedback if request.cite_by_id
+            else wire_feedback(request.repair_feedback)
+        )
     if request.summary_input:
         content = {"history_to_summarize": request.summary_input.model_dump()}
     if request.runtime_summary_input:
@@ -228,14 +245,18 @@ def build_payload(
         {"role": "system", "content": system},
         {"role": "user", "content": encode(content)},
     ]
-    if request.stage == "act" and not request.available_tools:
+    if request.stage == "act" and not request.available_tools and not request.cite_by_id:
         # 纯作答轮不再延续原生工具对话，但保留调用/结果关联与全部当前观测。
         content["completed_observations"] = [
             observation.model_dump(exclude_none=True)
             for observation in request.observations
         ]
         messages[1]["content"] = encode(content)
-    if request.stage == "act" and request.available_tools and continuation:
+    if request.cite_by_id and continuation:
+        from repoagent.models.cache_context import native_messages
+
+        messages += native_messages(continuation, model_observations, allow_unexecuted=True)
+    elif request.stage == "act" and request.available_tools and continuation:
         observations = {o.call.call_id: o for o in model_observations}
         seen = set()
         for raw in continuation:
@@ -265,7 +286,7 @@ def build_payload(
                 )
         if set(observations) != seen:
             raise ModelBudgetError(code="continuation_context_incomplete")
-    elif request.stage == "act" and request.available_tools:
+    elif request.stage == "act" and (request.available_tools or request.cite_by_id):
         # 重建assistant工具请求和tool结果成对消息，tool_call_id必须关联同一次操作。
         for observation in model_observations:
             call = observation.call

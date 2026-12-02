@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 # 发行包元数据；源码包位于 src/repoagent。
 name = "repoagent"
-version = "0.14.5"
+version = "0.14.5+graph.v3.8"
 description = "Evidence-grounded repository analysis"
 requires-python = ">=3.12,<3.13"
 # 已在本机验证的运行依赖；pytest/Ruff 属于 environment.yml 中的开发工具。
@@ -34,6 +34,10 @@ dependencies = [
 [project.scripts]
 # 安装后提供 repoagent 命令，等价调用 cli.main。
 repoagent = "repoagent.cli:main"
+repoagent-graph = "repoagent.graph_v3.cli:main"
+
+[project.optional-dependencies]
+graph-vectors = ["sqlite-vec==0.1.6", "onnxruntime==1.23.2"]
 
 [tool.setuptools.packages.find]
 # src 布局避免把测试目录等内容误当成发行包。

@@ -1,0 +1,486 @@
+"""Offline evidence acceptance through the candidate entry point and the SDK wire."""
+
+import json
+from contextlib import closing
+from unittest.mock import MagicMock
+
+import pytest
+from model_fixtures import model_config, response
+from openai.types.chat import ChatCompletion
+from test_graph_v3 import PYTHON, commit
+
+from repoagent.execution.limits import Limits
+from repoagent.execution.model_session import ModelSession
+from repoagent.execution.usage_store import UsageStore
+from repoagent.graph_v3.answer import GraphAnswers
+from repoagent.graph_v3.cli import main
+from repoagent.graph_v3.evidence import project_source
+from repoagent.graph_v3.index import build
+from repoagent.graph_v3.report import render_report
+from repoagent.graph_v3.session import InvestigationSession
+from repoagent.graph_v3.source import git, prepare
+from repoagent.graph_v3.tools import Investigation
+from repoagent.models.base import ModelServiceError
+from repoagent.models.chat_completions import ChatCompletionsAdapter
+from repoagent.models.chat_payload import compact_schema
+from repoagent.models.factory import create_adapter, load_model_credential
+from repoagent.models.mock import ScriptedModel
+from repoagent.models.transport import require_windows_loopback
+
+
+@pytest.fixture
+def prepared_graph(tmp_path):
+    repo, root = tmp_path / "repo", tmp_path / "graph"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    version = commit(repo, PYTHON | {"long.txt": "<" + "a" * 20_000 + "终点\n"})
+    snapshot = prepare(root, repo, version)
+    build(root, snapshot)
+    return root, snapshot, version
+
+
+def tool(call_id, name, **arguments):
+    return {
+        "kind": "tool_call",
+        "tool_call": {
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+        },
+    }
+
+
+def reply(identifier, text="Observed text."):
+    return {
+        "answer_status": "answered",
+        "paragraphs": [{"paragraph_id": "P1", "markdown": text, "evidence_ids": [identifier]}],
+    }
+
+
+def answer(identifier, text="Observed text."):
+    return {"kind": "paragraph_answer", "paragraph_answer": reply(identifier, text)}
+
+
+def read(call_id, path, start, end, **extra):
+    return tool(
+        call_id,
+        "read_lines",
+        ranges=[
+            {"path": path, "start_line": start, "end_line": end} | extra,
+        ],
+    )
+
+
+def test_graph_answer_sources_and_follow_up(prepared_graph):
+    root, snapshot, version = prepared_graph
+    with closing(Investigation(root, snapshot)) as inv:
+        cursor = inv.read_lines([{"path": "long.txt", "start_line": 1, "end_line": 1}])[
+            "items"
+        ][0]["next_cursor"]
+        with closing(InvestigationSession(root, inv, "question")) as session:
+            graph = GraphAnswers(session)
+            model = ScriptedModel(
+                [
+                    tool("find", "find_text", text="库存不足"),
+                    read("read1", "checkout.py", 5, 7),
+                    read("read2", "checkout.py", 6, 8),
+                    read("repeat", "checkout.py", 6, 8),
+                    read("partial", "long.txt", 1, 1),
+                    read("rest", "long.txt", 1, 1, cursor=cursor),
+                    answer("E3", "<answer>"),
+                    ModelServiceError(code="model_output_truncated"),
+                ]
+            )
+            result = graph.ask("What is the source?", model)
+            assert result["execution_status"] == "SUCCEEDED", result
+            assert len(model.responses) == 1 and result["usage"]["model_requests"] == 7
+            assert [e.evidence_id for e in model.requests[-1].evidence] == [
+                "E1",
+                "E2",
+                "E3",
+                "E4",
+            ]
+            assert not model.requests[
+                1
+            ].evidence  # Text search provided only navigation.
+            assert [
+                (e.start_line, e.end_line) for e in model.requests[-1].evidence
+            ] == [
+                (5, 7),
+                (6, 8),
+                (1, 1),
+                (1, 1),
+            ]
+            assert result["review"] == {"status": "skipped", "reason": "disabled"}
+            citation = result["citations"][0]
+            assert citation["commit"] == version and citation["path"] == "long.txt"
+            assert citation["start_line"] == citation["end_line"] == 1
+            preview = graph.preview(result["turn_id"], 0)
+            assert len(preview["text"]) == 16_384 and preview["truncated"]
+            assert "终点" not in preview["text"]
+            report = render_report(graph, result)
+            assert "&lt;answer&gt;" in report and "终点" not in report
+            assert "long.txt:1" in report and "截断片段" in report
+            assert result["answer"] == "<answer>\n\n〔long.txt:1〕"
+            assert '<a class="citation" href="#E3">long.txt:1</a>' in report
+            manifests = [
+                json.loads(r[0])
+                for r in session.db.execute(
+                    "SELECT manifest FROM qa_request ORDER BY rowid",
+                )
+            ]
+            assert [row["evidence_id"] for row in manifests[-1]] == [
+                "E1",
+                "E2",
+                "E3",
+                "E4",
+            ]
+            assert {row[0] for row in session.db.execute("SELECT stage FROM qa_request")} == {"act"}
+
+        with closing(InvestigationSession(root, inv, "question")) as session:
+            graph = GraphAnswers(session)
+            assert graph.preview(result["turn_id"], 0) == preview
+            failed = graph.ask(
+                "Cite what you already saw", ScriptedModel([answer("E3")]),
+                Limits(max_model_requests=1),
+            )
+            assert failed["answer_status"] == "insufficient_evidence" and not failed["citations"]
+            model = ScriptedModel(
+                [
+                    read("partial", "long.txt", 1, 1),
+                    answer("E3"),
+                    answer("E991"),
+                ]
+            )
+            follow_up = graph.ask("Read the first page again", model)
+            assert model.requests[0].session_messages[0]["answer"] == "<answer>"
+            assert follow_up["citations"][0]["evidence_id"] == "E3"
+            assert follow_up["review"] == {
+                "status": "skipped",
+                "reason": "disabled",
+            }
+            assert len(model.requests) == 2
+            unlinked = answer("E3")
+            unlinked["paragraph_answer"]["paragraphs"].append({"paragraph_id": "P2", "markdown": "Unlinked."})
+            invalid = graph.ask(
+                "Read and cite both claims",
+                ScriptedModel([read("partial", "long.txt", 1, 1), unlinked]),
+                Limits(max_model_requests=2),
+            )
+            assert invalid["citation_validation"] == "partial"
+            assert invalid["answer"].startswith("Observed text.\n\n〔long.txt:1〕\n\n")
+            assert "Unlinked." not in invalid["answer"] and "1 段内容" in invalid["answer"]
+            assert graph.previous_turns(1)[0]["answer"] == "Observed text.\n\n" + invalid["limitations"][0]
+
+
+def test_explore_gaps_and_truncated_rows(prepared_graph):
+    root, snapshot, _ = prepared_graph
+    with closing(Investigation(root, snapshot)) as inv:
+        actual = inv.describe() | inv.explore_behavior("submit check")
+        _, groups = project_source(inv, "explore_behavior", actual)
+        sources = [fragment for _, fragments in groups for fragment in fragments]
+        assert sources and any(item.path == "checkout.py" for item in sources)
+        lines = PYTHON["checkout.py"].split("\n")
+        window = {
+            "path": "checkout.py",
+            "lines": [
+                {"line": 1, "text": lines[0], "truncated": False},
+                {"line": 3, "text": lines[2][:4], "truncated": True},
+                {"line": 4, "text": lines[3], "truncated": False},
+            ],
+        }
+        _, groups = project_source(
+            inv, "explore_behavior", inv.describe() | {"windows": [window]}
+        )
+        sources = [fragment for _, fragments in groups for fragment in fragments]
+        assert [(f.start_line, f.end_line, f.truncated) for f in sources] == [
+            (1, 1, False),
+            (3, 3, True),
+            (4, 4, False),
+        ]
+        assert sources[1].text == "def "
+
+
+def test_graph_fixed_source_markdown_and_legacy_turn(prepared_graph):
+    root, snapshot, version = prepared_graph
+    with closing(Investigation(root, snapshot)) as inv:
+        with closing(InvestigationSession(root, inv, "legacy")) as session:
+            graph = GraphAnswers(session)
+            graph.repository = "https://github.com/example/project"
+            result = graph.ask("Find the source", ScriptedModel([read("src", "auth.py", 2, 2), answer("E1")]))
+            link = f"https://github.com/example/project/blob/{version}/auth.py#L2"
+            assert result["answer"] == f"Observed text.\n\n[auth.py:2]({link})"
+            assert f'href="{link}"' in render_report(graph, result)
+            legacy = dict(result, answer="Historical answer [C1].", contract="graph-answer-v2")
+            del legacy["paragraphs"]
+            legacy["claims"][0]["claim_id"] = "C1"
+            legacy["citations"][0]["claim_ids"] = ["C1"]
+            with session.db:
+                session.db.execute("UPDATE qa_turn SET result=?", (json.dumps(legacy),))
+
+        with closing(InvestigationSession(root, inv, "legacy")) as session:
+            graph = GraphAnswers(session)
+            old = graph.turn()
+            assert old == legacy and graph.preview(old["turn_id"], 0)["start_line"] == 2
+            assert "Historical answer [C1]." in render_report(graph, old)
+            assert graph.previous_turns(1)[0]["answer"] == legacy["answer"]
+
+
+def test_citation_is_unavailable_after_request_trimming(prepared_graph):
+    root, snapshot, _ = prepared_graph
+    model = ScriptedModel([read("long", "long.txt", 1, 1), answer("E1")])
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "bounded")) as session,
+    ):
+        result = GraphAnswers(session).ask(
+            "Read this line",
+            model,
+            Limits(max_input_estimate=8000, max_model_requests=2),
+        )
+        assert session.db.execute("SELECT count(*) FROM qa_evidence").fetchone()[0] == 1
+    assert result["answer_status"] == "insufficient_evidence" and not result["citations"]
+    assert not model.requests[-1].evidence and not model.requests[-1].available_tools
+
+
+@pytest.mark.parametrize("needs_source", [False, True])
+def test_graph_repairs_only_the_rejected_paragraph(prepared_graph, needs_source):
+    root, snapshot, _ = prepared_graph
+    first = "## Implementation\n\nThe entry point checks the request. It passes it to the handler."
+    middle = "The handler validates the payload. It then creates the order."
+    last = "Finally, the caller receives the result."
+    draft = answer("E1", first)
+    draft_paragraphs = draft["paragraph_answer"]["paragraphs"]
+    draft_paragraphs.extend([
+        {"paragraph_id": "P2", "markdown": middle, "evidence_ids": ["absent"]},
+        {"paragraph_id": "P3", "markdown": last, "evidence_ids": ["E1"]},
+    ])
+    patch = answer("E1", "Unrequested edit.")
+    patch["paragraph_answer"]["paragraphs"].append({
+        "paragraph_id": "P2",
+        "evidence_ids": ["E2", "E1", "E2"] if needs_source else ["E1"],
+        **({"markdown": "The handler validates the payload."} if needs_source else {}),
+    })
+    responses = [read("first", "auth.py", 2, 2), draft]
+    if needs_source:
+        responses.append(read("extra", "checkout.py", 5, 7))
+    model = ScriptedModel([*responses, patch])
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "repair")) as session,
+    ):
+        result = GraphAnswers(session).ask(
+            "Explain this flow", model, Limits(max_model_requests=len(model.responses))
+        )
+        feedback = model.requests[2].repair_feedback
+        assert feedback["issues"] == [
+            {"paragraph": draft_paragraphs[1], "code": "unknown_evidence_id"}
+        ]
+        rows = session.db.execute(
+            "SELECT kind,issues FROM qa_candidate WHERE turn_id=? ORDER BY rowid",
+            (result["turn_id"],),
+        ).fetchall()
+        assert [(row["kind"], json.loads(row["issues"])) for row in rows] == [
+            ("initial", {"P2": "unknown_evidence_id"}), ("repair", {}),
+        ]
+        report = render_report(GraphAnswers(session), result)
+    assert result["execution_status"] == "SUCCEEDED", result
+    assert result["citation_validation"] == "complete"
+    repaired_text = "The handler validates the payload." if needs_source else middle
+    repaired_references = "〔checkout.py:5–7〕 · 〔auth.py:2〕" if needs_source else "〔auth.py:2〕"
+    assert result["answer"] == "\n\n".join([
+        first, "〔auth.py:2〕", repaired_text, repaired_references, last, "〔auth.py:2〕",
+    ])
+    assert [p["markdown"] for p in result["paragraphs"]] == [first, repaired_text, last]
+    assert report.index(first) < report.index(repaired_text) < report.index(last)
+    assert "Unrequested edit." not in report
+    if needs_source:
+        assert report.index('href="#E2"') < report.index('href="#E1"', report.index(repaired_text))
+    assert result["tool_calls"] == (2 if needs_source else 1)
+    assert [citation["claim_ids"] for citation in result["citations"]] == (
+        [["P1", "P2", "P3"], ["P2"]] if needs_source else [["P1", "P2", "P3"]]
+    )
+    assert not model.responses and not model.requests[-1].available_tools
+
+
+@pytest.mark.parametrize("failure", [None, "json_syntax", "schema", "repeated", "budget"])
+def test_graph_id_protocol_with_local_provider_responses(prepared_graph, monkeypatch, failure):
+    root, snapshot, _ = prepared_graph
+    wires = []
+
+    class InlineTransport:
+        def run(self, coroutine):
+            # The send stub completes synchronously and needs no event loop or socket.
+            try:
+                coroutine.send(None)
+            except StopIteration as done:
+                return done.value
+            finally:
+                coroutine.close()
+            raise AssertionError("The provider stub must complete without awaiting I/O")
+
+        def close(self):
+            pass
+
+    def begin(adapter):
+        adapter._transport = InlineTransport()
+
+    async def send(adapter, payload, timeout, cancelled, on_delta=None):
+        wires.append(payload)
+        if len(wires) <= 2:
+            provider = response(
+                calls=[
+                    {
+                        "id": f"read-{len(wires)}",
+                        "type": "function",
+                        "function": {
+                            "name": "read_lines",
+                            "arguments": json.dumps(
+                                {
+                                    "ranges": [
+                                        {
+                                            "path": "auth.py",
+                                            "start_line": 2,
+                                            "end_line": 2,
+                                        }
+                                    ]
+                                }
+                            ),
+                        },
+                    }
+                ],
+                finish="tool_calls",
+            )
+        elif (len(wires) == 3 and failure in {"json_syntax", "repeated", "budget"}) or (
+            len(wires) == 4 and failure == "repeated"
+        ):
+            provider = response("[C2] malformed draft, never replay this body.")
+        elif len(wires) == 3 and failure == "schema":
+            provider = response(json.dumps(reply("E1") | {"paragraphs": "not a list"}))
+        else:
+            provider = response(json.dumps(reply("E1")))
+        completion = provider.json()
+        completion["id"] = f"offline-graph-{len(wires)}"
+        return ChatCompletion.model_validate(completion)
+
+    monkeypatch.setattr(ChatCompletionsAdapter, "begin_transport", begin)
+    monkeypatch.setattr(ChatCompletionsAdapter, "_send", send)
+    model = ModelSession(
+        ChatCompletionsAdapter(model_config(), api_key="offline-test-key"),
+        UsageStore(root / "usage-test.sqlite3"),
+    )
+
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "wire")) as session,
+    ):
+        registered = session.registry.schemas()
+        fingerprint = session.registry.fingerprint
+        result = GraphAnswers(session).ask(
+            "What happens on error?", model,
+            Limits(max_model_requests=3 if failure in {None, "budget"} else 5, content_review_enabled=True),
+        )
+        assert session.registry.schemas() == registered
+        assert session.registry.fingerprint == fingerprint
+    assert len(wires) == (3 if failure in {None, "budget"} else 4)
+    assert [t["function"]["name"] for t in wires[0]["tools"]] == [
+        "list_files",
+        "find_text",
+        "find_definitions",
+        "query_relations",
+        "read_lines",
+        "explore_behavior",
+    ]
+    with closing(Investigation(root, snapshot)) as inv:
+        with closing(InvestigationSession(root, inv, "wire")) as reopened:
+            assert reopened.registry.fingerprint == fingerprint
+    for projected, registered_tool in zip(wires[0]["tools"], registered, strict=True):
+        function = projected["function"]
+        assert function == compact_schema(registered_tool | {"description": function["description"]})
+        guidance = json.loads(function["description"])
+        assert set(guidance) == {"functionality", "use_when"}
+        assert all(isinstance(value, str) and value.strip() for value in guidance.values())
+    for before, after in zip(wires, wires[1:]):
+        assert after["messages"][:len(before["messages"])] == before["messages"]
+    assert wires[-1]["tool_choice"] == "none"
+    tool_message = next(m for m in wires[1]["messages"] if m["role"] == "tool")
+    assert tool_message["tool_call_id"] == "read-1"
+    assert json.loads(tool_message["content"])["result"]["items"][0]["evidence_ids"] == ["E1"]
+    for wire in wires[1:]:
+        assert '"evidence_ids"' in wire["messages"][0]["content"]
+        assert '"paragraphs"' in wire["messages"][0]["content"]
+        assert '"claims"' not in wire["messages"][0]["content"]
+        assert wires[0]["tools"] == wire["tools"]
+        context = json.loads(wire["messages"][-1]["content"])["host_control"]
+        assert context["citation_policy"]["allowed_source_evidence_ids"] == ["E1"]
+        source_events = [
+            json.loads(m["content"])["source_event"] for m in wire["messages"]
+            if m["role"] == "user" and "source_event" in json.loads(m["content"])
+        ]
+        assert len(source_events) == 1 and "库存不足" in source_events[0]["text"]
+    assert all(
+        "content_review" not in json.loads(wire["messages"][1]["content"])
+        for wire in wires
+    )
+    if len(wires) == 4:
+        assert "malformed draft" not in json.dumps(wires[-1]["messages"])
+        notice, = json.loads(wires[-1]["messages"][-1]["content"])["host_control"][
+            "previous_failure_summary"
+        ]
+        assert "重新提交" in notice["instruction"] and notice["validation_errors"]
+    if failure in {"repeated", "budget"}:
+        assert result["execution_status"] == "FAILED"
+        assert result["error"] == "invalid_model_response"
+        return
+    assert result["execution_status"] == "SUCCEEDED", result
+    assert (
+        result["citations"][0]["start_line"] == result["citations"][0]["end_line"] == 2
+    )
+
+
+def test_live_preflight_loads_selected_credential_locally(prepared_graph, monkeypatch, capsys):
+    root, snapshot, _ = prepared_graph
+    config = model_config()
+    model_file = root / "model.json"
+    model_file.write_text(config.model_dump_json(), encoding="utf-8")
+    env_file = root / "keys.env"
+    key_env = config.key_env
+    env_file.write_text(
+        f"IGNORED_EXAMPLE=unrelated\n{key_env}='local-test-credential'\n",
+        encoding="utf-8-sig",
+    )
+    monkeypatch.delenv(key_env, raising=False)
+    assert load_model_credential(key_env) == ""
+    assert create_adapter(config, env_file=env_file).model_id == config.model
+    assert load_model_credential(key_env) == ""
+
+    runner = MagicMock()
+    monkeypatch.setattr("repoagent.graph_v3.cli.asyncio.Runner", runner)
+    monkeypatch.setattr("repoagent.models.transport.require_windows_loopback", lambda: None)
+    assert main([
+        "--data", str(root), "ask", snapshot, "--model-config", str(model_file),
+        "--env-file", str(env_file), "--check",
+    ]) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["model_requests"] == 0
+    assert "local-test-credential" not in output.out + output.err
+    assert not (root / "sessions").exists()
+    runner.return_value.__enter__.return_value.get_loop.assert_called_once()
+
+    env_file.write_text(f"{key_env}=first\n{key_env}=second\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Missing or duplicate selected credential"):
+        create_adapter(config, env_file=env_file)
+
+
+def test_windows_loopback_fails_before_asyncio(monkeypatch):
+    from repoagent.models import transport
+    from repoagent.models.base import ModelServiceError
+
+    connector = MagicMock()
+    connector.__enter__.return_value.connect.side_effect = PermissionError(10013, "blocked")
+    sockets = MagicMock(side_effect=[MagicMock(), connector])
+    monkeypatch.setattr(transport.sys, "platform", "win32")
+    monkeypatch.setattr(transport.socket, "socket", sockets)
+    with pytest.raises(ModelServiceError) as error:
+        require_windows_loopback()
+    assert error.value.code == "local_loopback_unavailable"

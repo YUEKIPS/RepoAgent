@@ -23,7 +23,7 @@ DECLARATIONS = {
 }
 
 
-def parse_frontend(source: bytes, path: str, language: str) -> ParseResult:
+def parse_frontend(source: bytes, path: str, language: str, *, capture=None) -> ParseResult:
     if len(source) > MAX_FILE_BYTES:
         raise ValueError("Source exceeds the 1 MiB file limit")
     normalized = source.decode("utf-8-sig").encode("utf-8")
@@ -37,6 +37,7 @@ def parse_frontend(source: bytes, path: str, language: str) -> ParseResult:
         raise ValueError("Unsupported frontend grammar")
     tree = Parser(Language(grammar)).parse(normalized)
     symbols = []
+    spans = []
     cursor, owners, finished = tree.walk(), [None], False
     while not finished:
         node, owner = cursor.node, owners[-1]
@@ -77,6 +78,8 @@ def parse_frontend(source: bytes, path: str, language: str) -> ParseResult:
                     ),
                 )
             )
+            if capture is not None:
+                spans.append((node, node, node))
             if kind in {"class", "interface", "enum"}:
                 child_owner = f"{owner}.{name}" if owner else name
         if cursor.goto_first_child():
@@ -87,6 +90,8 @@ def parse_frontend(source: bytes, path: str, language: str) -> ParseResult:
                 finished = True
                 break
             owners.pop()
+    if capture is not None:
+        capture(tree, language, spans)
     return ParseResult(
         path=path,
         content_sha256=sha256(source).hexdigest(),

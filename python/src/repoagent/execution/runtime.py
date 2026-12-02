@@ -641,7 +641,7 @@ class Execution:
                 self.stop_retrieval("content_review_tools")
             if self.source_failure:
                 self.stop_retrieval(self.source_failure)
-            elif self.usage.tool_calls >= self.limits.max_tool_calls:
+            elif self.limits.tool_budget_exhausted(self.usage.tool_calls):
                 self.stop_retrieval("tool_calls")
             elif self.limits.max_model_requests - self.usage.model_requests <= max(1, min(self.limits.final_request_reserve, self.limits.max_model_requests // 3)):
                 self.stop_retrieval("model_requests")
@@ -774,7 +774,7 @@ class Execution:
         每次尝试先计数并记录call_id，非法名称/参数也不能免费无限试探。
         """
         self.guard()
-        if self.usage.tool_calls >= self.limits.max_tool_calls:
+        if self.limits.tool_budget_exhausted(self.usage.tool_calls):
             raise StopExecution("BUDGET_EXCEEDED", "tool_calls")
         # 计的是尝试而不只是成功次数；未知工具和坏参数也占额度，防止无限修正。
         self.usage.tool_calls += 1
@@ -808,7 +808,11 @@ class Execution:
             cache_key = json.dumps([call.name, self.registry.arguments(call), self.tools.generations()], sort_keys=True, ensure_ascii=False)
         except (KeyError, ValueError):
             cache_key = None
-        cacheable = call.name in {"read_file", "get_symbol", "search_code", "list_directory", "outline_file"} and self.registry.spec(call.name).origin == "builtin"
+        cacheable = (
+            cache_key is not None
+            and call.name in {"read_file", "get_symbol", "search_code", "list_directory", "outline_file"}
+            and self.registry.spec(call.name).origin == "builtin"
+        )
         cached_id = self.state.cached_tool_calls.get(cache_key) if cacheable else None
         cached = next((event["data"]["observation"]["outcome"] for event in reversed(self.conversation_session.events())
                        if event["type"] == "tool/settled" and event["data"]["observation"]["call"]["call_id"] == cached_id), None) if cached_id and call.name != "expand_evidence" else None
@@ -1308,10 +1312,10 @@ class Execution:
                     if self.recover_protocol("invalid_call_id"):
                         continue
                     raise StopExecution("FAILED", "invalid_call_id")
-                allowed_calls = self.limits.max_tool_calls - self.usage.tool_calls
-                if self.state.review_followup_tools_left is not None:
-                    allowed_calls = min(allowed_calls, self.state.review_followup_tools_left)
-                if len(calls) > allowed_calls:
+                allowed_calls = self.limits.remaining_tool_calls(self.usage.tool_calls)
+                followup_calls = self.state.review_followup_tools_left
+                if ((allowed_calls is not None and len(calls) > allowed_calls)
+                        or (followup_calls is not None and len(calls) > followup_calls)):
                     self.pending_response = None
                     self.stop_retrieval("tool_calls")
                     continue

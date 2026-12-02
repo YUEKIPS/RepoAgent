@@ -255,6 +255,24 @@ class WireAnswer(StrictModel):
     limitations: list[str] = Field(default_factory=list)
 
 
+class AnswerParagraph(StrictModel):
+    paragraph_id: str = Field(pattern=r"^P[1-9][0-9]*$")
+    markdown: str | None = Field(default=None, min_length=1)
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
+class ParagraphAnswer(StrictModel):
+    answer_status: Literal["answered", "insufficient_evidence"]
+    paragraphs: list[AnswerParagraph]
+    limitations: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def unique_paragraph_ids(self):
+        if len({paragraph.paragraph_id for paragraph in self.paragraphs}) != len(self.paragraphs):
+            raise ValueError("Paragraph IDs must be unique")
+        return self
+
+
 class ReviewBodyEdit(StrictModel):
     old_text: str = Field(min_length=1, max_length=3000)
     new_text: str = Field(max_length=4000)
@@ -395,6 +413,7 @@ class Observation(StrictModel):
 
 # 每次请求的显式上下文：阶段、指令、当前问题、累计证据、工具和观测。
 class ModelRequest(StrictModel):
+    cite_by_id: bool = Field(default=False, exclude_if=lambda value: not value)
     source_capabilities: dict = Field(default_factory=dict)
     investigation: dict | None = None
     review_input: dict | None = None
@@ -432,9 +451,10 @@ class ModelRequest(StrictModel):
 
 # 统一内部响应：规划、最终回答、单工具或批工具，kind决定唯一载荷。
 class ModelResponse(StrictModel):
-    kind: Literal["plan", "answer", "tool_call", "tool_calls", "summary", "citation_patch", "review"]
+    kind: Literal["plan", "answer", "paragraph_answer", "tool_call", "tool_calls", "summary", "citation_patch", "review"]
     plan: Plan | None = None
     answer: Answer | None = None
+    paragraph_answer: ParagraphAnswer | None = Field(default=None, exclude_if=lambda value: value is None)
     tool_call: ToolCall | None = None
     tool_calls: list[ToolCall] | None = Field(default=None, min_length=1, max_length=8)
     summary: SummaryResult | None = None
@@ -444,7 +464,7 @@ class ModelResponse(StrictModel):
     @model_validator(mode="after")
     def matching_payload(self):
         """根据kind检查恰好一个对应载荷存在；拒绝混合或缺失的响应。"""
-        for name in ("plan", "answer", "tool_call", "tool_calls", "summary", "citation_patch", "review"):
+        for name in ("plan", "answer", "paragraph_answer", "tool_call", "tool_calls", "summary", "citation_patch", "review"):
             if (getattr(self, name) is not None) != (self.kind == name):
                 raise ValueError("Response kind and payload do not match")
         return self

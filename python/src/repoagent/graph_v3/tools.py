@@ -1,0 +1,490 @@
+"""Snapshot-scoped implementations of the read-only investigation tools."""
+
+import base64
+import fnmatch
+import itertools
+import json
+from collections import deque
+
+from repoagent.snapshots.repository import safe_relative
+
+from .index import index_path, metadata, scope_sql
+from .source import digest, open_readonly, source_path
+from .syntax import line_map, utf8_boundary
+from .vector import VectorSearch
+
+EDGE_TYPES = ("CALLS", "IMPORTS", "INHERITS", "CONTAINS")
+
+
+def path_value(path):
+    return safe_relative(path, allow_root=True)
+
+
+def cursor_for(identity, position):
+    return base64.urlsafe_b64encode(
+        json.dumps([identity, position], separators=(",", ":")).encode()
+    ).decode()
+
+
+def offset_for(cursor, identity):
+    if cursor is None:
+        return 0
+    try:
+        key, value = json.loads(
+            base64.b64decode(cursor.encode(), altchars=b"-_", validate=True)
+        )
+        if key == identity and type(value) is int and 0 <= value <= 2**31:
+            return value
+    except (ValueError, TypeError, UnicodeError):
+        pass
+    raise ValueError("invalid_cursor")
+
+
+def page(iterator, limit, cursor, identity):
+    start = offset_for(cursor, identity)
+    rows = list(itertools.islice(iterator, start, start + limit + 1))
+    return rows[:limit], cursor_for(identity, start + limit) if len(
+        rows
+    ) > limit else None
+
+
+def node_item(row):
+    return dict(
+        symbol_id=row["id"],
+        name=row["name"],
+        qualified_name=row["qualified"],
+        kind=row["kind"],
+        path=row["path"],
+        start_line=row["line"],
+        end_line=row["end_line"],
+        column_bytes=row["col"],
+        start_byte=row["b0"],
+        end_byte=row["b1"],
+    )
+
+
+def relation_item(row, depth):
+    return dict(
+        id=row["id"],
+        source=row["src"],
+        target=row["dst"],
+        kind=row["kind"],
+        path=row["path"],
+        line=row["line"],
+        end_line=row["end_line"],
+        column_bytes=row["col"],
+        start_byte=row["b0"],
+        end_byte=row["b1"],
+        depth=depth,
+        binding_basis=json.loads(row["via"]) if row["via"] else None,
+    )
+
+
+class Investigation:
+    def __init__(self, root, snapshot, *, fixed=False, embedder=None, enriched=False):
+        self.snapshot = snapshot
+        self.src = open_readonly(source_path(root, snapshot))
+        self.source = dict(self.src.execute("SELECT * FROM source").fetchone())
+        location, self.index = index_path(root, snapshot, fixed=fixed)
+        self.graph = open_readonly(location) if location.is_file() else None
+        if self.graph is not None and metadata(self.graph)["index_id"] != self.index:
+            self.close()
+            raise ValueError("index_identity_mismatch")
+        self.vector = (
+            VectorSearch(root, self.index, embedder, enriched) if embedder else None
+        )
+
+    def close(self):
+        self.src.close()
+        if self.graph is not None:
+            self.graph.close()
+
+    def describe(self):
+        return dict(
+            commit=self.source["commit_id"],
+            snapshot_id=self.snapshot,
+            index_id=self.index if self.graph else None,
+        )
+
+    def file_record(self, path):
+        row = self.src.execute(
+            """SELECT file.*, payload.utf8 FROM file LEFT JOIN payload USING(blob)
+                               WHERE path=?""",
+            (path,),
+        ).fetchone()
+        return row
+
+    def coverage(self, path=None):
+        if self.graph is None:
+            return "index_not_ready"
+        if path is not None:
+            row = self.graph.execute(
+                "SELECT state FROM coverage WHERE path=?", (path,)
+            ).fetchone()
+            return row["state"] if row else "not_found"
+        counts = self.graph.execute(
+            "SELECT state,count(*) FROM coverage GROUP BY state ORDER BY state"
+        )
+        return dict(counts)
+
+    def nodes(self, ids):
+        return [
+            node_item(row)
+            for item in dict.fromkeys(ids)
+            if (
+                row := self.graph.execute(
+                    "SELECT * FROM node WHERE id=?", (item,)
+                ).fetchone()
+            )
+        ]
+
+    def list_files(
+        self, path="", pattern=None, language=None, depth=None, limit=30, cursor=None
+    ):
+        scope = path_value(path)
+        predicate, parameters = scope_sql("path", scope)
+        rows = self.src.execute(
+            f"SELECT path,size,language,state FROM file WHERE {predicate} ORDER BY path",
+            parameters,
+        )
+
+        def entries():
+            for row in rows:
+                name = row["path"]
+                relative = name[len(scope) :].lstrip("/")
+                if (
+                    (depth is not None and relative.count("/") > depth)
+                    or (pattern and not fnmatch.fnmatchcase(relative or name, pattern))
+                    or (language and row["language"] != language.lower())
+                ):
+                    continue
+                yield dict(row) | {"graph_state": self.coverage(name)}
+
+        result, next_cursor = page(
+            entries(),
+            limit,
+            cursor,
+            digest(self.snapshot, "file", scope, pattern, language, depth),
+        )
+        return dict(items=result, next_cursor=next_cursor, path=scope)
+
+    def find_text(self, text, path="", language=None, limit=25, cursor=None):
+        scope = path_value(path)
+        needle = text.encode()
+        if not needle:
+            raise ValueError("empty_literal")
+        predicate, parameters = scope_sql("file.path", scope)
+        if language:
+            predicate += " AND file.language=?"
+            parameters += (language.lower(),)
+        coverage = dict(
+            self.src.execute(
+                f"SELECT state, count(*) FROM file WHERE {predicate} GROUP BY state",
+                parameters,
+            )
+        )
+        rows = self.src.execute(
+            f"""SELECT file.path,payload.utf8 FROM file JOIN payload USING(blob)
+                                  WHERE file.state='readable' AND {predicate} ORDER BY file.path""",
+            parameters,
+        )
+
+        def matches():
+            for row in rows:
+                source = row["utf8"]
+                pos = source.find(needle)
+                if pos < 0:
+                    continue
+                get_line = line_map(source)
+                while pos >= 0:
+                    end = pos + len(needle)
+                    start_line_at = source.rfind(b"\n", 0, pos) + 1
+                    end_line_at = source.rfind(b"\n", 0, end) + 1
+                    preview_start = utf8_boundary(source, max(start_line_at, pos - 80))
+                    stop = source.find(b"\n", pos)
+                    stop = len(source) if stop < 0 else stop
+                    preview_end = utf8_boundary(source, min(stop, pos + 160))
+                    yield dict(
+                        path=row["path"],
+                        line=get_line(pos),
+                        end_line=get_line(end),
+                        column_bytes=pos - start_line_at,
+                        end_column_bytes=end - end_line_at,
+                        start_byte=pos,
+                        end_byte=end,
+                        preview=source[preview_start:preview_end].decode(),
+                        preview_truncated=preview_start != start_line_at
+                        or preview_end != stop,
+                    )
+                    pos = source.find(needle, pos + len(needle))
+
+        items, next_cursor = page(
+            matches(),
+            limit,
+            cursor,
+            digest(self.snapshot, "text", text, scope, language),
+        )
+        return dict(items=items, next_cursor=next_cursor, path=scope, coverage=coverage)
+
+    def find_definitions(self, name=None, path=None, line=None, limit=25, cursor=None):
+        if (
+            not name
+            and path is None
+            or line is not None
+            and (path is None or name is not None)
+        ):
+            raise ValueError("provide_name_path_or_path_and_line")
+        scope = path_value(path) if path is not None else ""
+        if self.graph is None:
+            return dict(items=[], status="index_not_ready")
+        if line is not None:
+            state = self.coverage(scope)
+            rows = list(
+                self.graph.execute(
+                    """SELECT * FROM node WHERE path=? AND line<=? AND end_line>=?
+                                             ORDER BY line,col,id""",
+                    (scope, line, line),
+                )
+            )
+            parents = {row["parent"] for row in rows}
+            items = [
+                node_item(row)
+                for row in rows
+                if row["id"] not in parents
+                and (row["kind"] != "file" or state in {"parsed", "syntax_error"})
+            ]
+            return dict(
+                items=items,
+                status="ambiguous"
+                if len(items) > 1
+                else "matched"
+                if items
+                else "no_match",
+                coverage=state,
+            )
+        if name:
+            predicate, parameters = scope_sql("path", scope)
+            rows = self.graph.execute(
+                f"""SELECT * FROM node WHERE kind!='file' AND {predicate}
+                AND (qualified=? OR name=? OR substr(qualified,-?)=?)
+                ORDER BY (qualified=?) DESC,path,line,col,id""",
+                (*parameters, name, name, len(name) + 1, "." + name, name),
+            )
+        else:
+            rows = self.graph.execute(
+                "SELECT * FROM node WHERE path=? AND kind!='file' ORDER BY line,col,id",
+                (scope,),
+            )
+        items, next_cursor = page(
+            (node_item(row) for row in rows),
+            limit,
+            cursor,
+            digest(self.index, "definition", name, scope),
+        )
+        return dict(
+            items=items,
+            status="ambiguous"
+            if name and (len(items) > 1 or next_cursor)
+            else "matched"
+            if items
+            else "no_match",
+            next_cursor=next_cursor,
+            coverage=self.coverage(scope) if scope and not name else self.coverage(),
+        )
+
+    def edge_rows(self, actor, direction, kinds, limit):
+        key = "src" if direction == "out" else "dst"
+        placeholders = ",".join("?" for _ in kinds)
+        return self.graph.execute(
+            f"""SELECT edge.*,ref.via FROM edge LEFT JOIN ref ON ref.id=edge.ref
+            WHERE edge.{key}=? AND edge.kind IN ({placeholders}) ORDER BY edge.kind,edge.path,edge.line,edge.col,edge.id
+            LIMIT ?""",
+            (actor, *kinds, limit),
+        )
+
+    def walk(
+        self,
+        origins,
+        kinds,
+        direction,
+        depth,
+        *,
+        target=None,
+        node_limit=64,
+        edge_limit=128,
+    ):
+        discovered = {symbol: None for symbol in origins}
+        queue = deque((symbol, 0) for symbol in origins)
+        edges = {}
+        truncated = False
+        seen = set()
+        while queue and (target is None or target not in discovered):
+            actor, level = queue.popleft()
+            if level >= depth:
+                continue
+            seen.add(actor)
+            rows = self.edge_rows(actor, direction, kinds, edge_limit + 1)
+            for count, row in enumerate(rows):
+                if count == edge_limit or (
+                    len(edges) >= edge_limit and row["id"] not in edges
+                ):
+                    truncated = True
+                    break
+                other = row["dst" if direction == "out" else "src"]
+                if other not in discovered and len(discovered) >= node_limit:
+                    truncated = True
+                    continue
+                edges.setdefault(row["id"], relation_item(row, level + 1))
+                if other not in discovered:
+                    discovered[other] = (actor, row["id"])
+                    queue.append((other, level + 1))
+                if target is not None and target in discovered:
+                    break
+        path = []
+        if target is not None:
+            endpoint = target
+            while discovered.get(endpoint):
+                endpoint, edge_id = discovered[endpoint]
+                path.append(edges[edge_id])
+            path.reverse()
+        return list(edges.values()), list(discovered), seen, path, truncated
+
+    def uncertainty(self, visited, direction, kinds, limit=25):
+        if not visited:
+            return [], False
+        ids, labels = ",".join("?" for _ in visited), ",".join("?" for _ in kinds)
+        relation = (
+            "ref"
+            if direction == "out"
+            else "ref JOIN uncertain_target ON uncertain_target.ref=ref.id"
+        )
+        field = "ref.source" if direction == "out" else "uncertain_target.target"
+        rows = self.graph.execute(
+            f"""SELECT DISTINCT ref.id,ref.source,ref.path,ref.kind,ref.expression,ref.line,
+          ref.end_line,ref.col,ref.state,ref.reason,ref.candidates,ref.via FROM {relation}
+          WHERE {field} IN ({ids}) AND ref.kind IN ({labels}) AND ref.state!='bound'
+          ORDER BY ref.path,ref.line,ref.col,ref.id LIMIT ?""",
+            (*sorted(visited), *kinds, limit + 1),
+        )
+        items = [
+            dict(row)
+            | {
+                "candidates": json.loads(row["candidates"]),
+                "via": json.loads(row["via"]) if row["via"] else None,
+            }
+            for row in rows
+        ]
+        return items[:limit], len(items) > limit
+
+    def query_relations(
+        self, symbol_id, target_id=None, direction="out", kinds=None, max_depth=None
+    ):
+        if self.graph is None:
+            return dict(status="index_not_ready", relations=[])
+        requested = [symbol_id] + (
+            [target_id] if target_id and target_id != symbol_id else []
+        )
+        if len(self.nodes(requested)) != len(requested):
+            return dict(status="unknown_symbol", relations=[])
+        kinds = tuple(kinds or EDGE_TYPES)
+        depth = max_depth if max_depth is not None else (3 if target_id else 1)
+        edges, visited, walked, path, truncated = self.walk(
+            [symbol_id], kinds, direction, depth, target=target_id
+        )
+        unresolved, extra = self.uncertainty(walked, direction, kinds)
+        graph_scope = self.coverage()
+        coverage_limited = any(
+            state not in {"parsed", "text_only"} for state in graph_scope
+        )
+        found = bool(path or target_id == symbol_id) if target_id else bool(edges)
+        relevant = path if target_id else edges
+        used = requested + [
+            row[key] for row in relevant for key in ("source", "target")
+        ]
+        used.extend(row["source"] for row in unresolved)
+        used.extend(item for row in unresolved for item in row["candidates"])
+        unresolved_total = self.graph.execute(
+            f"SELECT count(*) FROM ref WHERE state!='bound' AND kind IN ({','.join('?' for _ in kinds)})",
+            kinds,
+        ).fetchone()[0]
+        return dict(
+            status="matched"
+            if found
+            else "truncated"
+            if truncated
+            else "partial"
+            if coverage_limited or unresolved
+            else "no_match",
+            relations=relevant,
+            definitions=self.nodes(used),
+            unresolved=unresolved,
+            coverage=graph_scope,
+            truncated=truncated or extra,
+            direction=direction,
+            max_depth=depth,
+            visited_nodes=len(visited),
+            path_found=found if target_id else None,
+            index_unbound_or_ambiguous=unresolved_total,
+        )
+
+    def read_lines(self, ranges):
+        items, budget = [], 16 * 1024
+        for request in ranges:
+            path = path_value(request["path"])
+            start, end = request["start_line"], request["end_line"]
+            if start > end:
+                raise ValueError("invalid_line_interval")
+            row = self.file_record(path)
+            state = row["state"] if row else "not_found"
+            if state != "readable":
+                items.append(dict(path=path, status=state))
+                continue
+            raw = row["utf8"]
+            offsets = [
+                0,
+                *(
+                    i + 1
+                    for i, char in enumerate(raw)
+                    if char == 10 and i + 1 < len(raw)
+                ),
+            ]
+            if start > len(offsets):
+                items.append(
+                    dict(path=path, status="line_out_of_range", line_count=len(offsets))
+                )
+                continue
+            left, right = (
+                offsets[start - 1],
+                offsets[end] if end < len(offsets) else len(raw),
+            )
+            identity = digest(self.snapshot, path, start, end, "original")
+            pos = left + offset_for(request.get("cursor"), identity)
+            if not left <= pos <= right or utf8_boundary(raw, pos) != pos:
+                raise ValueError("invalid_read_cursor_offset")
+            tail = utf8_boundary(raw, min(pos + budget, right))
+            budget -= tail - pos
+            locations = line_map(raw)
+            items.append(
+                dict(
+                    path=path,
+                    status="matched",
+                    text=raw[pos:tail].decode(),
+                    start_line=locations(pos),
+                    end_line=locations(max(pos, tail - 1)),
+                    start_byte=pos,
+                    end_byte=tail,
+                    blob_id=row["blob"],
+                    encoding=row["encoding"],
+                    next_cursor=cursor_for(identity, tail - left)
+                    if tail < right
+                    else None,
+                )
+            )
+        return dict(items=items)
+
+    def explore_behavior(self, question, keywords=None, symbol_ids=None, path=""):
+        from .explore import explore
+
+        return explore(
+            self, question, keywords or [], symbol_ids or [], path_value(path)
+        )

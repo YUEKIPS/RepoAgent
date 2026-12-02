@@ -6,7 +6,11 @@
 import json
 from copy import deepcopy
 
-from repoagent.execution.contracts import ModelCallRecord, ModelRequest, ModelResponse
+from repoagent.execution.contracts import (
+    ModelCallRecord,
+    ModelRequest,
+    ModelResponse,
+)
 from repoagent.models.base import CallOutcome, PreparedCall
 from repoagent.models.base import ModelServiceError as ModelServiceError
 

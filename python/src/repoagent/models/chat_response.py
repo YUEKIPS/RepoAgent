@@ -9,6 +9,7 @@ from repoagent.execution.contracts import (
     ContentReview,
     ModelCallRecord,
     ModelResponse,
+    ParagraphAnswer,
     Plan,
     SummaryResult,
     ToolCall,
@@ -161,6 +162,9 @@ def decode_chat_completion(result, request, record, config, native_thinking):
         elif request.stage == "plan":
             response = ModelResponse(kind="plan", plan=Plan.model_validate(raw))
             record.response_shape = "plan_object"
+        elif request.cite_by_id:
+            response = ModelResponse(kind="paragraph_answer", paragraph_answer=ParagraphAnswer.model_validate(raw))
+            record.response_shape = "answer_with_paragraph_evidence"
         elif request.stage == "review":
             response = ModelResponse(kind="review", review=ContentReview.model_validate(raw))
             record.response_shape = "review_object"
@@ -169,7 +173,15 @@ def decode_chat_completion(result, request, record, config, native_thinking):
                 kind="answer", answer=materialize_answer(WireAnswer.model_validate(raw), request.evidence)
             )
             record.response_shape = "answer_object"
-        expected = "citation_patch" if is_citation_patch(request.repair_feedback) else request.stage if request.stage in {"plan", "summary", "review"} else "answer"
+        expected = "answer"
+        if is_citation_patch(request.repair_feedback):
+            expected = "citation_patch"
+        elif request.cite_by_id:
+            expected = "paragraph_answer"
+        elif request.stage in {"plan", "summary"} or (
+            request.stage == "review" and not request.cite_by_id
+        ):
+            expected = request.stage
         if response.kind != expected:
             raise ModelServiceError(code="unexpected_model_response")
         return CallOutcome(response, record, protocol_state)
@@ -190,12 +202,16 @@ def decode_chat_completion(result, request, record, config, native_thinking):
             "answer",
             "answer_status",
             "claims",
+            "paragraphs",
+            "paragraph_id",
+            "markdown",
             "citations",
             "limitations",
             "claim_id",
             "claim_ids",
             "text",
             "evidence_id",
+            "evidence_ids",
             "commit",
             "path",
             "start_line",
@@ -225,7 +241,9 @@ def decode_chat_completion(result, request, record, config, native_thinking):
             "unknown" if record.input_tokens is None else "not_calculated"
         )
         failure = ModelServiceError(code="invalid_model_response", record=record)
-        failure.protocol_state = protocol_state
+        failure.protocol_state = (
+            None if request.cite_by_id and record.finish_reason == "stop" else protocol_state
+        )
         raise failure from None
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         record.validation_stage = "json_syntax"
@@ -236,5 +254,5 @@ def decode_chat_completion(result, request, record, config, native_thinking):
             "unknown" if record.input_tokens is None else "not_calculated"
         )
         failure = ModelServiceError(code="invalid_model_response", record=record)
-        failure.protocol_state = protocol_state
+        failure.protocol_state = None if request.cite_by_id else protocol_state
         raise failure from None

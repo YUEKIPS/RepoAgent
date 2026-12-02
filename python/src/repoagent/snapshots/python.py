@@ -8,13 +8,14 @@ from tree_sitter import Language, Parser
 from repoagent.snapshots.symbols import MAX_FILE_BYTES, ParseResult, Symbol
 
 
-def parse_python(source: bytes, path: str) -> ParseResult:
+def parse_python(source: bytes, path: str, *, capture=None) -> ParseResult:
     if len(source) > MAX_FILE_BYTES:
         raise ValueError("Python source exceeds the 1 MiB file limit")
     normalized = source.decode("utf-8-sig").encode("utf-8")
     tree = Parser(Language(tree_sitter_python.language())).parse(normalized)
     cursor, scopes, finished = tree.walk(), [(None, None)], False
     symbols = []
+    spans = []
     while not finished:
         node = cursor.node
         owner, scope_kind = scopes[-1]
@@ -37,6 +38,8 @@ def parse_python(source: bytes, path: str) -> ParseResult:
                     end_line=max(span.start_point.row + 1,
                                  span.end_point.row + bool(span.end_point.column)),
                 ))
+                if capture is not None:
+                    spans.append((node, span, span))
                 child_scope = (f"{owner}.{name}" if owner else name,
                                "class" if kind == "class" else "function")
         if cursor.goto_first_child():
@@ -47,6 +50,8 @@ def parse_python(source: bytes, path: str) -> ParseResult:
                 finished = True
                 break
             scopes.pop()
+    if capture is not None:
+        capture(tree, "python", spans)
     return ParseResult(
         path=path, content_sha256=sha256(source).hexdigest(),
         parse_status="syntax_error" if tree.root_node.has_error else "parsed",
