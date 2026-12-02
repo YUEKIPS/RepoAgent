@@ -1,13 +1,18 @@
 {
-  "version": "0.14.5+graph.v3.8",
-  "kind": "graph-prompt-candidate",
-  "previous_public_commit": "090962b1ed17582cddc3a1f2421640ac63a29c64",
-  "tested_wheel_sha256": "4ebe017b29667d4eff874fa97cedb34e606d5f7947daabdfe1dc83360e203bcd",
+  "version": "1.2.0rc1",
+  "tag": "v1.2.0-rc.1",
+  "kind": "graph-release-candidate",
+  "previous_public_commit": "88c10281490cdabf5c81e353730ef1ec965885c8",
+  "benchmark_baseline": {
+    "version": "0.14.5+graph.v3.8",
+    "source_commit": "cfa970d8ff30e2e5cf8297ad245366040dd7c399",
+    "wheel_sha256": "4ebe017b29667d4eff874fa97cedb34e606d5f7947daabdfe1dc83360e203bcd"
+  },
   "answer_protocol": "graph-answer-v3",
   "final_model_review": false,
   "source_sha256": {
-    "python/pyproject.toml": "5056504e7ff09fa451f179c940728fa087be21f5e1359241b31430a5907a747c",
-    "python/src/repoagent/__init__.py": "96755520cdb1e6626020f6e1a6d01ea5e5e7b7184407bcc27e73eae9e67893c5",
+    "python/pyproject.toml": "79143a7ad77ff1f09125c2984b3286e14260f7c08c504745f8a7b7008cb10554",
+    "python/src/repoagent/__init__.py": "eb804ba1b3e2a541bccfef4c437d83680354a6f31469050528b4de329e6806c6",
     "python/src/repoagent/__main__.py": "234fc2619edb1afa099b08daa5d11dc538685c28c82a36addeac43404c28904c",
     "python/src/repoagent/application/__init__.py": "65ca5bd0bb8b9fb077b8f2363af3ae6479c5871c3e22cdeb2ee2307f726e546e",
     "python/src/repoagent/application/recovery.py": "382d7a498d16b6d11f37346f2d547576c207a1e4f9efaeece45d506a300fe1b6",
@@ -134,6 +139,5 @@
     "python/src/repoagent/web/static/style-session.css": "607e0eee3deeb58f122fe8f965dd8c96a4df9662ab2a89a0fce7b3c874f89f76",
     "python/src/repoagent/web/static/theme.js": "2396e065e159396e30cdac0af667d7237301fdcbc21ccf5f57ae90e413c455c0",
     "python/src/repoagent/web/streams.py": "1b6ce711cac17d502858ba72fb7393f693c931eeca222d618223c2943c422084"
-  },
-  "source_hash_basis": "Git blob bytes after repository line-ending normalization"
+  }
 }
