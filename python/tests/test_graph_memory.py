@@ -930,3 +930,56 @@ def test_real_trace_hygiene_run_length_folding_efficiency_gate_and_repo_strippin
     assert "sanic" not in cleaned.model_dump_json().lower()
     assert "Sanic" not in cleaned.key_facts
     assert "HTTP/1.1" in cleaned.key_facts
+
+
+def test_prompt_profile_legacy_vs_v2_wire_isolation(prepared_graph, capsys, tmp_path):
+    from repoagent.graph_v3.answer import (
+        INSTRUCTION,
+        LEGACY_INSTRUCTION,
+        LEGACY_MODEL_TOOL_DESCRIPTIONS,
+        MODEL_TOOL_DESCRIPTIONS,
+    )
+    from repoagent.graph_v3.index import json_text
+
+    root, snapshot, _ = prepared_graph
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "prof-legacy", prompt_profile="legacy")) as s_leg,
+        closing(InvestigationSession(root, inv, "prof-v2", prompt_profile="v2")) as s_v2,
+    ):
+        assert s_leg.registry.fingerprint != s_v2.registry.fingerprint
+
+        m_leg = ScriptedModel([read("r1", "auth.py", 1, 2), answer("E1")])
+        res_leg = GraphAnswers(s_leg).ask("Where is auth?", m_leg)
+        assert res_leg["execution_status"] == "SUCCEEDED"
+        req_leg = m_leg.requests[0]
+        assert req_leg.instruction == LEGACY_INSTRUCTION
+        leg_tools = {t["name"]: t for t in req_leg.available_tools}
+        assert leg_tools["explore_behavior"]["description"] == json_text(
+            LEGACY_MODEL_TOOL_DESCRIPTIONS["explore_behavior"]
+        )
+        assert "description" not in leg_tools["explore_behavior"]["parameters"]["properties"]["symbol_ids"]
+
+        m_v2 = ScriptedModel([read("r2", "auth.py", 1, 2), answer("E2")])
+        res_v2 = GraphAnswers(s_v2).ask("Where is auth?", m_v2)
+        assert res_v2["execution_status"] == "SUCCEEDED"
+        req_v2 = m_v2.requests[0]
+        assert req_v2.instruction == INSTRUCTION
+        v2_tools = {t["name"]: t for t in req_v2.available_tools}
+        assert v2_tools["explore_behavior"]["description"] == json_text(
+            MODEL_TOOL_DESCRIPTIONS["explore_behavior"]
+        )
+        assert "description" in v2_tools["explore_behavior"]["parameters"]["properties"]["symbol_ids"]
+
+    # CLI flag `--prompt-profile legacy` works end-to-end.
+    script_file = tmp_path / "leg.json"
+    script_file.write_text(
+        json.dumps([read("c1", "auth.py", 1, 2), answer("E3")]),
+        encoding="utf-8",
+    )
+    assert main([
+        "--data", str(root), "ask", snapshot, "Where is auth?",
+        "--session", "cli-legacy", "--prompt-profile", "legacy", "--script", str(script_file),
+    ]) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["execution_status"] == "SUCCEEDED"

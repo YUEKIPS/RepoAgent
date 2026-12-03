@@ -193,6 +193,12 @@ def _add_memory_subparser(commands):
     )
     train_cmd.add_argument("--env-file", type=Path)
     train_cmd.add_argument("--no-resume", action="store_true")
+    train_cmd.add_argument(
+        "--prompt-profile",
+        choices=("v2", "legacy"),
+        default="v2",
+        help="Prompt and tool-schema profile (v2=upgraded default, legacy=v1.2.0-rc.1 baseline)",
+    )
     _add_ask_memory_args(
         train_cmd, default_mode="proceduralization", default_update="adjustment"
     )
@@ -293,6 +299,12 @@ def parser():
                 "--check",
                 action="store_true",
                 help="Check the snapshot, model credentials and local event loop without a model request",
+            )
+            command.add_argument(
+                "--prompt-profile",
+                choices=("v2", "legacy"),
+                default="v2",
+                help="Prompt and tool-schema profile (v2=upgraded default, legacy=v1.2.0-rc.1 baseline)",
             )
             _add_ask_memory_args(command, default_mode="off", default_update="off")
         if name in {"citation", "report"}:
@@ -577,7 +589,14 @@ def _memory_train_command(command, root, embedder=None):
                 root, command.snapshot, embedder=embedder, enriched=command.enriched
             )
         ) as inv,
-        closing(InvestigationSession(root, inv, command.session)) as session,
+        closing(
+            InvestigationSession(
+                root,
+                inv,
+                command.session,
+                prompt_profile=getattr(command, "prompt_profile", "v2"),
+            )
+        ) as session,
         ProceduralMemoryService.for_data_root(
             root,
             db_path=command.memory_db,
@@ -685,7 +704,12 @@ def main(argv=None):
                 )
                 return 0
             with closing(
-                InvestigationSession(root, inv, getattr(command, "session", None))
+                InvestigationSession(
+                    root,
+                    inv,
+                    getattr(command, "session", None),
+                    prompt_profile=getattr(command, "prompt_profile", "v2"),
+                )
             ) as session:
                 if command.command == "tools":
                     emit(

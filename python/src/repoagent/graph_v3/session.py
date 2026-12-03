@@ -150,7 +150,111 @@ CREATE TABLE IF NOT EXISTS qa_candidate (session TEXT NOT NULL, turn_id TEXT NOT
 """
 
 
-def registry_for(investigation):
+PROMPT_PROFILES = ("v2", "legacy")
+
+LEGACY_SCHEMAS = {
+    "list_files": (
+        "按目录、路径模式或语言列出文件路径。返回匹配路径、可读状态、图谱覆盖状态与续页位置。",
+        object_schema(
+            {
+                "path": PATH,
+                "pattern": PATH,
+                "language": LANGUAGE,
+                "depth": {"type": "integer", "minimum": 0, "maximum": 100},
+                **PAGE_FIELDS,
+            }
+        ),
+    ),
+    "find_text": (
+        "查找原样文本在可读文件中出现的位置。返回匹配行、字节列、覆盖范围和续页位置。",
+        object_schema(
+            {
+                "text": {"type": "string", "minLength": 1, "maxLength": 1000},
+                "path": PATH,
+                "language": LANGUAGE,
+                **PAGE_FIELDS,
+            },
+            ("text",),
+        ),
+    ),
+    "find_definitions": (
+        "按符号名查定义，按文件列定义，或用文件和行号定位包含该行的最内层声明。返回符号 ID 和定义位置。",
+        object_schema(
+            {
+                "name": {"type": "string", "minLength": 1, "maxLength": 512},
+                "path": PATH,
+                "line": LINE,
+                **PAGE_FIELDS,
+            }
+        ),
+    ),
+    "query_relations": (
+        "从已知符号按方向和关系类型查静态关系，可指定最大深度或第二个符号 ID。返回关系端点、发生位置和覆盖。",
+        object_schema(
+            {
+                "symbol_id": ID,
+                "target_id": ID,
+                "direction": {"enum": ["in", "out"]},
+                "kinds": {
+                    "type": "array",
+                    "items": {"enum": list(EDGE_TYPES)},
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "uniqueItems": True,
+                },
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 3},
+            },
+            ("symbol_id",),
+        ),
+    ),
+    "read_lines": (
+        "按文件路径与起止行号读取固定版本的原文，支持批量读取。用返回的游标继续读取截断范围。",
+        object_schema(
+            {
+                "ranges": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "items": object_schema(
+                        {
+                            "path": PATH,
+                            "start_line": LINE,
+                            "end_line": LINE,
+                            "cursor": PAGE_FIELDS["cursor"],
+                        },
+                        ("path", "start_line", "end_line"),
+                    ),
+                }
+            },
+            ("ranges",),
+        ),
+    ),
+    "explore_behavior": (
+        "行为的实现入口或关键链路尚不明确时，从问题找候选入口并返回关联定义、静态关系和原文。",
+        object_schema(
+            {
+                "question": {"type": "string", "minLength": 1, "maxLength": 2400},
+                "keywords": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 160},
+                },
+                "symbol_ids": {"type": "array", "maxItems": 8, "items": ID},
+                "path": PATH,
+            },
+            ("question",),
+        ),
+    ),
+}
+
+
+def schemas_for(prompt_profile: str = "v2"):
+    if prompt_profile not in PROMPT_PROFILES:
+        raise ValueError(f"invalid_prompt_profile: {prompt_profile}")
+    return LEGACY_SCHEMAS if prompt_profile == "legacy" else SCHEMAS
+
+
+def registry_for(investigation, *, prompt_profile: str = "v2"):
     registry = ToolRegistry()
 
     def wrap(handler):
@@ -163,7 +267,7 @@ def registry_for(investigation):
 
         return invoke
 
-    for name, (description, schema) in SCHEMAS.items():
+    for name, (description, schema) in schemas_for(prompt_profile).items():
         registry.register(
             ToolSpec(
                 name,
@@ -177,12 +281,15 @@ def registry_for(investigation):
 
 
 class InvestigationSession:
-    def __init__(self, root, investigation, session=None):
+    def __init__(self, root, investigation, session=None, *, prompt_profile: str = "v2"):
         session = session or uuid4().hex
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session):
             raise ValueError("invalid_session_id")
+        if prompt_profile not in PROMPT_PROFILES:
+            raise ValueError(f"invalid_prompt_profile: {prompt_profile}")
         self.id = session
-        self.registry = registry_for(investigation)
+        self.prompt_profile = prompt_profile
+        self.registry = registry_for(investigation, prompt_profile=prompt_profile)
         self.dispatcher = Dispatcher(investigation, registry=self.registry)
         self.investigation = investigation
         binding = digest(
