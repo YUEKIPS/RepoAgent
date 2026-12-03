@@ -48,7 +48,7 @@ def build_payload(
         "paragraphs": [
             {
                 "paragraph_id": "P1",
-                "markdown": "创建订单前，调用方先计算扣减后的库存。随后它直接返回创建结果，因此计算出的新库存没有写回。",
+                "markdown": "Before creating an order, the caller computes the decremented stock and returns immediately without persisting the updated inventory.",
                 "evidence_ids": ["E1", "E2"],
             }
         ],
@@ -97,13 +97,13 @@ def build_payload(
     if request.procedural_memory:
         content["procedural_memory_guidance_not_source_evidence"] = {
             "usage_note": (
-                "程序性记忆使用协议（先参考策略、再以源码核实）："
-                "1) 首轮规划工具路径时，优先参照 entries 中的 script（工具选择顺序、验证维度与收敛停止条件）与 "
-                "trajectory_exemplar（将占位参数替换为本仓目标），避免无过滤全仓扫或逐段串行读取；"
-                "2) 每次发起工具前对照 anti_patterns 避开已知低效弯路与漏查项；"
-                "3) 若本仓目录结构不同、命中为空或图谱覆盖不足，应立即切换等价工具而不僵化套用模板；"
-                "4) 严格证据红线：以下记忆仅为策略参考，绝不是当前仓库源码证据，严禁引用其中任何内容或假设示例路径/符号存在，"
-                "所有结论与 evidence_ids 必须完全基于本轮实际工具读取的源码。"
+                "Procedural memory protocol (follow strategy, verify in source): "
+                "1) When planning round-1 tools, follow each entry's script (tool order, verification checks, convergence stop condition) "
+                "and trajectory_exemplar (replace placeholder args with current repo targets); avoid unscoped repo-wide scans or serial single-range reads; "
+                "2) Check anti_patterns before calling tools to avoid known detours or missed branches; "
+                "3) If the current repo layout differs, hits are empty, or graph coverage is partial, pivot immediately to equivalent tools instead of forcing the template; "
+                "4) Strict evidence boundary: these entries are strategy hints only and NEVER source evidence for the current repo—never cite them or assume placeholder paths/symbols exist; "
+                "all conclusions and evidence_ids must come solely from source snippets read in this turn."
             ),
             "entries": request.procedural_memory,
         }

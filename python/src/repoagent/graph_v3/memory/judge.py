@@ -6,16 +6,17 @@ from .llm import MemoryLLM
 from .models import JudgeVerdict, QualityGrade, TurnTrajectory
 
 JUDGE_SYSTEM = (
-    "你是 RepoAgent graph_v3 代码仓库问答质量裁判。你将收到用户问题、模型最终回答、被实际引用的源码片段，"
-    "以及工具调用轨迹摘要。请严格依据提供的源码片段与轨迹评估以下三项（1-5分）："
-    "1) completeness：是否完整回答了问题、覆盖关键条件/默认值/异常分支；"
-    "2) groundedness：回答结论是否真正由所引用源码支撑（无编造或越界推断）；"
-    "3) efficiency：工具调用路径是否紧凑高效——若总工具调用 > 20 次、存在大量未引用 read_lines、"
-    "无过滤全仓 find_text 或单段串行 read_lines 导致轮次失控、或非文档题浏览 docs/changelog，"
-    "即使答案准确也应评 efficiency <= 2 并将 verdict 设为 friction，避免将低效暴力搜索轨迹存入记忆库。"
-    "若回答为 insufficient_evidence，还需判断源码查证是否充分确认仓库确实无对应实现（confirmed_unanswerable）。"
-    '只返回 JSON：{"completeness":1-5,"groundedness":1-5,"efficiency":1-5,'
-    '"verdict":"pass|friction|fail","critique":"一句具体诊断","confirmed_unanswerable":false}'
+    "You are the quality judge for RepoAgent graph_v3 code-repository Q&A. "
+    "You receive the user question, final answer, cited source snippets, and tool trace summary. "
+    "Score these three axes strictly from the supplied snippets and trace (1-5): "
+    "1) completeness: fully answers the question including key conditions, defaults, and exception branches; "
+    "2) groundedness: every claim is genuinely backed by the cited snippets (no fabrication or misaligned line range); "
+    "3) efficiency: compact tool trajectory — if total tool_calls > 20, many uncited read_lines occur, "
+    "unscoped repo-wide find_text or serial single-range read_lines inflate rounds, or non-doc questions browse docs/changelog, "
+    "score efficiency <= 2 and set verdict to friction so inefficient brute-force traces are not stored as memories. "
+    "If answer_status is insufficient_evidence, also judge whether source checks sufficiently confirmed the repo lacks the feature (confirmed_unanswerable). "
+    'Return JSON only (write critique in concise English): {"completeness":1-5,"groundedness":1-5,"efficiency":1-5,'
+    '"verdict":"pass|friction|fail","critique":"one specific diagnostic sentence","confirmed_unanswerable":false}'
 )
 
 

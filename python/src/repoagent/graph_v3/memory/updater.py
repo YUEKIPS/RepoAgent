@@ -3,7 +3,7 @@
 import json
 
 from .builder import MemoryBuilder
-from .desensitize import desensitize_entry
+from .desensitize import desensitize_entry, extract_trajectory_identifiers
 from .judge import MemoryJudge
 from .llm import MemoryLLM
 from .models import (
@@ -16,13 +16,16 @@ from .models import (
 from .store import MemoryStore
 
 ADJUST_SYSTEM = (
-    "你是 RepoAgent graph_v3 程序性记忆（MemP）的失败反思与原地修订器。系统将提供：本轮召回的一条或多条历史程序性记忆、"
-    "本轮问题、实际工具轨迹以及失败/高摩擦原因（常见包括：无 path/language 过滤的全仓 find_text、单段串行 read_lines 未合并批量读取、"
-    "跳过 explore_behavior 或 find_definitions->query_relations 静态图谱、跨界浏览 docs/changelog 导致步数失控、引用缺失/未知证据 ID 或修补轮次）。"
-    "请先做精准归因（Credit Assignment）：仅选出确实导致本次失败或摩擦的责任 memory_id，"
-    "不要修改无辜的记忆；然后针对每条责任记忆给出修订后的精炼 script 和 1 条具体、可执行到工具与参数层面的防坑 anti_pattern（禁止空泛套话）。"
-    "注意 global 记忆必须保持脱敏，不得写入具体仓库名、文件路径、行号、symbol_id 或证据 ID。"
-    '只返回 JSON：{"revisions":[{"memory_id":"...","reason":"...","script":["..."],'
+    "You are the failure-reflection and in-place revision engine for RepoAgent graph_v3 Procedural Memory (MemP). "
+    "You receive recalled procedural memories, the user question, actual tool trace, and failure/friction reasons "
+    "(common patterns: unscoped repo-wide find_text without path/language, serial single-range read_lines instead of batched reads, "
+    "skipping explore_behavior or find_definitions->query_relations static graph traversal, browsing docs/changelog on non-doc tasks, "
+    "misaligned read_lines ranges, missing/unknown evidence IDs, or repair rounds). "
+    "First perform strict Credit Assignment: select ONLY the responsible memory_id(s) that genuinely contributed to this failure/friction; "
+    "do NOT modify innocent memories. Then output a concise revised ENGLISH script and ONE concrete, tool/argument-level anti_pattern (no vague platitudes). "
+    "Strict abstraction for global memories: NEVER include repository names, file paths, line numbers, symbol_ids, evidence IDs, "
+    "OR repo-specific class/method/function/parameter names (replace concrete names with <target_class>, <target_method>, <flag_param>, <module_dir>). "
+    'Return JSON only (write ALL text strictly in concise English): {"revisions":[{"memory_id":"...","reason":"...","script":["..."],'
     '"add_anti_pattern":"..."}]}'
 )
 
@@ -357,6 +360,11 @@ class MemoryUpdater:
                     }
                 ),
                 source_repo_key=trajectory.repo_key,
+                extra_identifiers=(
+                    extract_trajectory_identifiers(trajectory)
+                    if target.scope == "global"
+                    else None
+                ),
             )
             reason = str(plan.get("reason", "")).strip() or "; ".join(reasons) or "adjustment"
             if not dry_run:
@@ -433,15 +441,15 @@ class MemoryUpdater:
     ) -> dict:
         issue_codes = sorted(set(trajectory.initial_issues.values()))
         if "unknown_evidence_id" in issue_codes:
-            tip = "严禁使用未出现在最新 host_control 允许列表中的证据 ID，作答前核对每个 evidence_id。"
+            tip = "Never emit evidence_ids absent from the latest host_control allowed_source_evidence_ids list; verify each ID before answering."
         elif "missing_paragraph_evidence" in issue_codes or "partial_citations" in reasons:
-            tip = "每段结论必须绑定本轮 read_lines 或 explore_behavior 返回的有效源码证据 ID，无证据则写入 limitations。"
+            tip = "Bind every answer paragraph to valid evidence_ids returned by read_lines or explore_behavior in this turn; record unsupported gaps in limitations."
         elif "tool_budget_pressure" in reasons:
-            tip = "定位到关键定义和异常分支原文后及时收敛作答，避免重复读取或过度展开无关调用链。"
+            tip = "Stop and answer once target definitions and branch/error paths are verified; avoid redundant reads or unrelated call chains."
         elif "insufficient_evidence" in reasons:
-            tip = "若首次检索未命中，先换用 find_text / list_files 或拓宽 explore_behavior 关键词再确认是否存在实现。"
+            tip = "If initial lookup misses, broaden explore_behavior keywords or run scoped find_text/list_files before concluding insufficient_evidence."
         else:
-            tip = f"注意避免本轮失败模式（{', '.join(reasons[:2]) or 'execution_friction'}），先验证关键源码再交卷。"
+            tip = f"Avoid recurring friction ({', '.join(reasons[:2]) or 'execution_friction'}) by verifying exact symbol line anchors before batched read_lines."
         return {
             "memory_id": target.memory_id,
             "reason": "; ".join(reasons) or "deterministic_adjustment",

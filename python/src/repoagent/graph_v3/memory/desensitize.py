@@ -19,6 +19,32 @@ FILE_PATH_RE = re.compile(
 )
 QUOTED_LITERAL_RE = re.compile(r'["\'`][^"\'`]{2,80}["\'`]')
 WORD_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{1,40}|[\u4e00-\u9fff]{2,8}")
+IDENT_ONLY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{2,64}$")
+CAMEL_IDENT_RE = re.compile(r"\b[A-Z][a-z]+[A-Z][A-Za-z0-9]*\b")
+LONG_SNAKE_RE = re.compile(r"(?<![<A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+){2,}(?![>A-Za-z0-9_])")
+
+PRESERVED_TECHNICAL_TOKENS = {
+    # RepoAgent tools & schema/protocol fields
+    "list_files", "find_text", "find_definitions", "query_relations", "read_lines",
+    "explore_behavior", "symbol_id", "symbol_ids", "target_id", "max_depth",
+    "start_line", "end_line", "next_cursor", "evidence_ids", "host_control",
+    "insufficient_evidence", "anti_patterns", "trajectory_exemplar", "key_facts",
+    "args_template", "procedural_memory", "tool_calls", "max_tool_calls",
+    "include_package_data", "install_requires", "extras_require", "setup_requires",
+    "python_requires", "package_data", "entry_points", "test_suite",
+    # Placeholders & generic task/programming terms
+    "source_file", "module_dir", "target_symbol", "target_method", "target_class",
+    "flag_param", "config_key", "domain_keyword", "literal_or_error_text",
+    "user_question", "path_pattern", "target_line", "target_symbol_id",
+    "repo_root", "module_file", "line_range", "evidence_id",
+    "cross_layer", "entry_point", "call_chain", "read_only",
+    # Common Python dunders / stdlib / HTTP terms
+    "__init__", "__enter__", "__exit__", "__wrapped__", "__version__", "__call__",
+    "__getattr__", "__setattr__", "__delattr__", "__all__", "__name__", "__main__",
+    "__aenter__", "__aexit__", "__iter__", "__next__", "__len__", "__getitem__",
+    "functools", "inspect", "asyncio", "typing", "urllib", "http", "https",
+    "pyproject", "setuptools", "pytest", "mypy",
+}
 
 STOP_WORDS = {
     "the", "and", "for", "with", "that", "this", "from", "what", "where", "when",
@@ -67,12 +93,12 @@ TASK_PATTERNS: list[tuple[TaskType, tuple[str, ...]]] = [
 ]
 
 TASK_FACT_LABELS: dict[TaskType, str] = {
-    "location": "定位符号定义与源码位置",
-    "flow": "追踪跨函数调用流程与状态流转",
-    "exception": "核对异常处理错误路径与边界条件",
-    "cross_layer": "核对跨层或跨模块字段与契约一致性",
-    "unanswerable": "确认仓库无对应实现并规范说明缺口",
-    "general": "代码仓库只读调查与证据核对",
+    "location": "locate symbol definition and source position",
+    "flow": "trace cross-function call flow and state transitions",
+    "exception": "verify exception handling error paths and edge cases",
+    "cross_layer": "verify cross-layer or cross-module contract consistency",
+    "unanswerable": "confirm missing implementation and document evidence gaps",
+    "general": "read-only repository investigation and evidence verification",
 }
 
 
@@ -176,8 +202,48 @@ def top_directory(path: str) -> str:
     return f"{parts[0]}/<module_file>"
 
 
+def extract_trajectory_identifiers(trajectory: TurnTrajectory) -> set[str]:
+    """Extract repo-specific symbol/method/flag names observed in a trajectory for global scrubbing."""
+    found: set[str] = set()
+
+    def consider(raw: str) -> None:
+        token = (raw or "").strip()
+        if not token or len(token) < 4:
+            return
+        low = token.lower()
+        if low in PRESERVED_TECHNICAL_TOKENS or low in STOP_WORDS or low in GENERIC_REPO_TOKENS:
+            return
+        if token.startswith("__") and token.endswith("__"):
+            return
+        if IDENT_ONLY_RE.fullmatch(token):
+            # Keep single-word lowercase English words out; target snake_case or CamelCase symbols.
+            if "_" in token or any(ch.isupper() for ch in token[1:]) or (
+                token[0].isupper() and any(ch.islower() for ch in token[1:]) and len(token) >= 6
+            ):
+                found.add(token)
+
+    for step in trajectory.steps:
+        args = step.arguments or {}
+        if step.name == "find_definitions" and isinstance(args.get("name"), str):
+            for part in re.split(r"[.\s]+", args["name"]):
+                consider(part)
+        elif step.name == "find_text" and isinstance(args.get("text"), str):
+            text = args["text"].strip()
+            if IDENT_ONLY_RE.fullmatch(text):
+                consider(text)
+    for match in CAMEL_IDENT_RE.findall(strip_prompt_envelope(trajectory.question)):
+        consider(match)
+    for match in LONG_SNAKE_RE.findall(strip_prompt_envelope(trajectory.question)):
+        consider(match)
+    return found
+
+
 def desensitize_text(
-    text: str, *, scope: EntryScope, repo_tokens: set[str] | None = None
+    text: str,
+    *,
+    scope: EntryScope,
+    repo_tokens: set[str] | None = None,
+    extra_identifiers: set[str] | None = None,
 ) -> str:
     result = SHA64_RE.sub("<symbol_id>", text or "")
     result = EVIDENCE_ID_RE.sub("<evidence_id>", result)
@@ -185,8 +251,22 @@ def desensitize_text(
     if scope == "global":
         result = FILE_PATH_RE.sub("<source_file>", result)
         for token in sorted(repo_tokens or (), key=len, reverse=True):
-            pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])", re.IGNORECASE)
+            pattern = re.compile(rf"(?<![<A-Za-z0-9_]){re.escape(token)}(?![>A-Za-z0-9_])", re.IGNORECASE)
             result = pattern.sub("<repo>", result)
+        for ident in sorted(extra_identifiers or (), key=len, reverse=True):
+            if ident.lower() in PRESERVED_TECHNICAL_TOKENS:
+                continue
+            flags = 0 if any(ch.isupper() for ch in ident) else re.IGNORECASE
+            pattern = re.compile(rf"(?<![<A-Za-z0-9_]){re.escape(ident)}(?![>A-Za-z0-9_])", flags)
+            result = pattern.sub("<target_symbol>", result)
+
+        def _scrub_long_snake(match: re.Match[str]) -> str:
+            token = match.group(0)
+            if token.lower() in PRESERVED_TECHNICAL_TOKENS:
+                return token
+            return "<target_symbol>"
+
+        result = LONG_SNAKE_RE.sub(_scrub_long_snake, result)
     return " ".join(result.split())
 
 
@@ -285,7 +365,10 @@ def desensitize_arguments(
 
 
 def desensitize_entry(
-    entry: MemoryEntry, *, source_repo_key: str | None = None
+    entry: MemoryEntry,
+    *,
+    source_repo_key: str | None = None,
+    extra_identifiers: set[str] | None = None,
 ) -> MemoryEntry:
     scope = entry.scope
     tokens = (
@@ -293,7 +376,8 @@ def desensitize_entry(
         if scope == "global"
         else set()
     )
-    title = desensitize_text(entry.title, scope=scope, repo_tokens=tokens)
+    idents = set(extra_identifiers or ()) if scope == "global" else set()
+    title = desensitize_text(entry.title, scope=scope, repo_tokens=tokens, extra_identifiers=idents)
     if scope == "global":
         title = QUOTED_LITERAL_RE.sub("<literal>", title)
     key_facts = []
@@ -301,12 +385,12 @@ def desensitize_entry(
     for fact in entry.key_facts:
         if scope == "global" and fact.strip().lower() in tokens:
             continue
-        cleaned = desensitize_text(fact, scope=scope, repo_tokens=tokens)
-        if cleaned and cleaned != "<repo>" and cleaned.lower() not in seen_facts:
+        cleaned = desensitize_text(fact, scope=scope, repo_tokens=tokens, extra_identifiers=idents)
+        if cleaned and cleaned not in {"<repo>", "<target_symbol>"} and cleaned.lower() not in seen_facts:
             seen_facts.add(cleaned.lower())
             key_facts.append(cleaned)
     script = [
-        desensitize_text(step, scope=scope, repo_tokens=tokens)
+        desensitize_text(step, scope=scope, repo_tokens=tokens, extra_identifiers=idents)
         for step in entry.script
         if step and step.strip()
     ]
@@ -315,14 +399,14 @@ def desensitize_entry(
             step=idx,
             tool=step.tool,
             args_template=desensitize_arguments(step.tool, step.args_template, scope=scope),
-            goal=desensitize_text(step.goal, scope=scope, repo_tokens=tokens),
+            goal=desensitize_text(step.goal, scope=scope, repo_tokens=tokens, extra_identifiers=idents),
         )
         for idx, step in enumerate(entry.trajectory_exemplar, start=1)
     ]
     anti_patterns = []
     seen_anti = set()
     for item in entry.anti_patterns:
-        cleaned = desensitize_text(item, scope=scope, repo_tokens=tokens)
+        cleaned = desensitize_text(item, scope=scope, repo_tokens=tokens, extra_identifiers=idents)
         if cleaned and cleaned.lower() not in seen_anti:
             seen_anti.add(cleaned.lower())
             anti_patterns.append(cleaned)

@@ -48,6 +48,20 @@ CREATE TABLE IF NOT EXISTS memory_fact (
 );
 CREATE INDEX IF NOT EXISTS idx_memory_fact_mem ON memory_fact(memory_id);
 
+CREATE TABLE IF NOT EXISTS memory_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS memory_fact_vec_map (
+    vec_rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+    memory_id TEXT NOT NULL,
+    fact_idx INTEGER NOT NULL,
+    UNIQUE(memory_id, fact_idx)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_fact_vec_map_mem
+    ON memory_fact_vec_map(memory_id);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
     memory_id UNINDEXED,
     title,
@@ -122,6 +136,122 @@ class MemoryStore:
         self.db = sqlite3.connect(self.path, timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self.vec_enabled = False
+        try:
+            from repoagent.graph_v3.vector import enable_vectors
+
+            enable_vectors(self.db)
+            self.vec_enabled = True
+        except Exception:
+            self.vec_enabled = False
+
+    def _get_meta(self, key: str) -> str | None:
+        row = self.db.execute(
+            "SELECT value FROM memory_meta WHERE key=?", (key,)
+        ).fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def _set_meta(self, key: str, value: str) -> None:
+        self.db.execute(
+            "INSERT INTO memory_meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+
+    def _vec_table_exists(self) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_fact_vec'"
+        ).fetchone()
+        return row is not None
+
+    def _ensure_vec_table(self, embedder_id: str, dimension: int) -> bool:
+        if not self.vec_enabled or not embedder_id or dimension <= 0:
+            return False
+        cur_embedder = self._get_meta("vec_embedder_id")
+        cur_dim = self._get_meta("vec_dimension")
+        if (
+            self._vec_table_exists()
+            and cur_embedder == embedder_id
+            and cur_dim == str(dimension)
+        ):
+            return True
+        self.db.execute("DROP TABLE IF EXISTS memory_fact_vec")
+        self.db.execute("DELETE FROM memory_fact_vec_map")
+        self.db.execute(
+            f"CREATE VIRTUAL TABLE memory_fact_vec USING vec0("
+            f"embedding float[{int(dimension)}] distance_metric=cosine)"
+        )
+        self._set_meta("vec_embedder_id", embedder_id)
+        self._set_meta("vec_dimension", str(dimension))
+        # Backfill all active facts matching this embedder and vector dimension.
+        expected_bytes = int(dimension) * 4
+        rows = self.db.execute(
+            """
+            SELECT f.memory_id, f.fact_idx, f.vector
+            FROM memory_fact f
+            JOIN memory_entry e ON e.memory_id = f.memory_id
+            WHERE e.status = 'active' AND f.embedder_id = ? AND f.vector IS NOT NULL
+            ORDER BY f.memory_id, f.fact_idx
+            """,
+            (embedder_id,),
+        ).fetchall()
+        for row in rows:
+            vec = row["vector"]
+            if isinstance(vec, (bytes, bytearray)) and len(vec) == expected_bytes:
+                cur = self.db.execute(
+                    "INSERT INTO memory_fact_vec_map(memory_id, fact_idx) VALUES(?, ?)",
+                    (row["memory_id"], row["fact_idx"]),
+                )
+                self.db.execute(
+                    "INSERT INTO memory_fact_vec(rowid, embedding) VALUES(?, ?)",
+                    (cur.lastrowid, bytes(vec)),
+                )
+        return True
+
+    def _delete_vec_rows(self, memory_id: str) -> None:
+        if self.vec_enabled and self._vec_table_exists():
+            rows = self.db.execute(
+                "SELECT vec_rowid FROM memory_fact_vec_map WHERE memory_id=?",
+                (memory_id,),
+            ).fetchall()
+            for row in rows:
+                self.db.execute(
+                    "DELETE FROM memory_fact_vec WHERE rowid=?", (row["vec_rowid"],)
+                )
+        self.db.execute(
+            "DELETE FROM memory_fact_vec_map WHERE memory_id=?", (memory_id,)
+        )
+
+    def _sync_vec_rows(
+        self,
+        memory_id: str,
+        embedder_id: str | None,
+        vectors: list[tuple[int, bytes]],
+        *,
+        is_active: bool,
+    ) -> None:
+        if not self.vec_enabled:
+            return
+        self._delete_vec_rows(memory_id)
+        if not is_active or not embedder_id or not vectors:
+            return
+        dim = len(vectors[0][1]) // 4
+        if dim <= 0 or len(vectors[0][1]) % 4 != 0:
+            return
+        if not self._ensure_vec_table(embedder_id, dim):
+            return
+        expected_bytes = dim * 4
+        for fact_idx, vec in vectors:
+            if not isinstance(vec, (bytes, bytearray)) or len(vec) != expected_bytes:
+                continue
+            cur = self.db.execute(
+                "INSERT OR REPLACE INTO memory_fact_vec_map(memory_id, fact_idx) VALUES(?, ?)",
+                (memory_id, fact_idx),
+            )
+            self.db.execute(
+                "INSERT INTO memory_fact_vec(rowid, embedding) VALUES(?, ?)",
+                (cur.lastrowid, bytes(vec)),
+            )
 
     def close(self):
         self.db.close()
@@ -205,6 +335,7 @@ class MemoryStore:
             self.db.execute(
                 "DELETE FROM memory_fact WHERE memory_id=?", (entry.memory_id,)
             )
+            indexed_vecs: list[tuple[int, bytes]] = []
             for idx, fact in enumerate(entry.key_facts):
                 vec = (
                     fact_vectors[idx]
@@ -216,6 +347,14 @@ class MemoryStore:
                     "VALUES(?,?,?,?,?)",
                     (entry.memory_id, idx, fact, embedder_id if vec else None, vec),
                 )
+                if vec is not None:
+                    indexed_vecs.append((idx, vec))
+            self._sync_vec_rows(
+                entry.memory_id,
+                embedder_id,
+                indexed_vecs,
+                is_active=(entry.status == "active"),
+            )
             self._index_fts(entry)
         return entry
 
@@ -293,6 +432,7 @@ class MemoryStore:
         with self.db:
             self.db.execute("DELETE FROM memory_entry WHERE memory_id=?", (memory_id,))
             self.db.execute("DELETE FROM memory_fact WHERE memory_id=?", (memory_id,))
+            self._delete_vec_rows(memory_id)
             self.db.execute("DELETE FROM memory_fts WHERE memory_id=?", (memory_id,))
         self.record_revision(
             memory_id=memory_id,
@@ -390,6 +530,76 @@ class MemoryStore:
                     """,
                     (embedder_id, vec, memory_id, fact_idx),
                 )
+            status_row = self.db.execute(
+                "SELECT status FROM memory_entry WHERE memory_id=?", (memory_id,)
+            ).fetchone()
+            is_active = bool(status_row is not None and status_row["status"] == "active")
+            all_rows = self.db.execute(
+                """
+                SELECT fact_idx, vector FROM memory_fact
+                WHERE memory_id=? AND embedder_id=? AND vector IS NOT NULL
+                ORDER BY fact_idx
+                """,
+                (memory_id, embedder_id),
+            ).fetchall()
+            self._sync_vec_rows(
+                memory_id,
+                embedder_id,
+                [(int(r["fact_idx"]), bytes(r["vector"])) for r in all_rows],
+                is_active=is_active,
+            )
+
+    def vec_search_facts(
+        self,
+        query_vecs: list[bytes],
+        *,
+        embedder_id: str,
+        candidate_ids: set[str] | None = None,
+        per_query_k: int = 48,
+    ) -> dict[str, float] | None:
+        """Query sqlite-vec vec0 cosine index and aggregate per-entry AveFact similarity."""
+        if not self.vec_enabled or not query_vecs or not embedder_id:
+            return None
+        dim = len(query_vecs[0]) // 4
+        if dim <= 0 or len(query_vecs[0]) % 4 != 0:
+            return None
+        with self.db:
+            if not self._ensure_vec_table(embedder_id, dim):
+                return None
+        count_row = self.db.execute(
+            "SELECT COUNT(*) AS cnt FROM memory_fact_vec_map"
+        ).fetchone()
+        total_indexed = int(count_row["cnt"]) if count_row is not None else 0
+        if total_indexed == 0:
+            return {}
+        k = max(1, min(int(per_query_k), total_indexed))
+        per_query_best: list[dict[str, float]] = []
+        seen_ids: set[str] = set()
+        for qvec in query_vecs:
+            rows = self.db.execute(
+                """
+                SELECT m.memory_id, v.distance
+                FROM memory_fact_vec v
+                JOIN memory_fact_vec_map m ON m.vec_rowid = v.rowid
+                WHERE v.embedding MATCH ? AND k = ?
+                """,
+                (qvec, k),
+            ).fetchall()
+            best_for_q: dict[str, float] = {}
+            for row in rows:
+                mid = str(row["memory_id"])
+                if candidate_ids is not None and mid not in candidate_ids:
+                    continue
+                sim = max(0.0, min(1.0, 1.0 - float(row["distance"])))
+                prev = best_for_q.get(mid)
+                if prev is None or sim > prev:
+                    best_for_q[mid] = sim
+                seen_ids.add(mid)
+            per_query_best.append(best_for_q)
+        return {
+            mid: sum(bucket.get(mid, 0.0) for bucket in per_query_best) / len(query_vecs)
+            for mid in seen_ids
+        }
 
     def fts_search(self, query: str, *, limit: int = 32) -> dict[str, float]:
         expression = fts_expression(query)

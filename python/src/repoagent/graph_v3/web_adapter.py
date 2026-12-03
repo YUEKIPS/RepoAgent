@@ -249,6 +249,7 @@ def run_graph_web_turn(
     cancelled=lambda: False,
     on_progress=None,
     model_dir: Path | None = None,
+    memory_model_dir: Path | None = None,
     enriched: bool = False,
     memory_config: MemoryConfig | None = None,
     memory_db: Path | None = None,
@@ -260,6 +261,14 @@ def run_graph_web_turn(
         effective_limits = limits.model_copy(update={"max_tool_calls": 0})
 
     embedder = LocalE5(model_dir) if model_dir is not None else None
+    if memory_model_dir is not None:
+        memory_embedder = (
+            embedder
+            if (embedder is not None and model_dir is not None and memory_model_dir.resolve() == model_dir.resolve())
+            else LocalE5(memory_model_dir)
+        )
+    else:
+        memory_embedder = embedder
     graph_session_id = f"web_{web_session_id}"
     member = query.workspace.repositories[0]
     member_origin = origin_fields(member)
@@ -277,7 +286,7 @@ def run_graph_web_turn(
             graph_root,
             db_path=memory_db,
             config=memory_config,
-            embedder=embedder,
+            embedder=memory_embedder,
             llm=llm,
         )
 

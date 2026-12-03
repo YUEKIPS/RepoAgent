@@ -10,6 +10,7 @@ from .desensitize import (
     desensitize_arguments,
     desensitize_entry,
     extract_heuristic_factors,
+    extract_trajectory_identifiers,
     has_repo_specific_structure,
     infer_task_type,
 )
@@ -29,31 +30,33 @@ from .retrieve import MemoryRetriever, avefact_similarity
 from .store import MemoryStore
 
 BUILD_SYSTEM = (
-    "你是 RepoAgent graph_v3 的程序性记忆（Procedural Memory）蒸馏器。请将一次高质量代码仓库问答轨迹"
-    "提炼为可复用的 Proceduralization（高层抽象脚本 + 精简最优工具调用骨架）。"
-    "工具能力画像（提炼时须遵循其最佳实践，做规范化重构而非机械照搬原始绕路）："
-    "- explore_behavior(question, keywords?, path?, symbol_ids?)：开放机制/入口不明/跨文件问题首选，一次返回候选定义、2 跳关系和带证据 ID 的原文（无需先有 symbol_id）；"
-    "- list_files(path?, pattern?, language?, depth?)：确认模块目录与缩域；"
-    "- find_definitions(name? | path | path+line)：按名查定义、仅 path 列文件大纲、path+line 查最内层声明获取 symbol_id；"
-    "- query_relations(symbol_id, target_id?, direction=in|out, kinds?, max_depth?)：沿静态图谱追踪调用/继承/导入链路；"
-    "- find_text(text, path?, language?)：按字面量/错误消息查位置，须尽量带 path/language 缩域；"
-    "- read_lines(ranges=[...])：将多个已知目标合并为单次批量读取（最多 8 段）并获取可引用证据 ID。"
-    "要求：1) script 为 3-6 条简洁步骤，写明最优工具选择顺序、关键分支/异常查证深度与明确收敛停止条件（非文档题不浏览 docs/changelog）；"
-    "2) key_facts 为 3-6 条供向量检索的核心任务要素短语（不含具体仓库名与停用词）；"
-    "3) trajectory_exemplar 为 1-5 步精简最优工具调用模板（合并零碎 read_lines 为批量读取，缩域 find_text）；"
-    "4) global 作用域必须完全脱敏，不得保留具体仓库名、文件路径、行号、symbol_id 或证据 ID。"
-    '只返回 JSON：{"title":"...","task_type":"location|flow|exception|cross_layer|unanswerable|general",'
+    "You are the Procedural Memory (MemP) distiller for RepoAgent graph_v3. "
+    "Distill a high-quality repository Q&A trajectory into a reusable ENGLISH Proceduralization "
+    "(high-level abstract script + minimal optimal tool skeleton). "
+    "Normalize into best-practice tool usage instead of copying detours: "
+    "- explore_behavior(question, keywords?, path?, symbol_ids?): first choice for open mechanism/unknown-entry/cross-file questions; returns candidate definitions, 2-hop relations, and cited snippets in one call (no symbol_id required first); "
+    "- list_files(path?, pattern?, language?, depth?): confirm module layout and narrow directory scope; "
+    "- find_definitions(name? | path | path+line): locate symbol definition, file outline (path only), or enclosing declaration (path+line) to obtain symbol_id; "
+    "- query_relations(symbol_id, target_id?, direction=in|out, kinds?, max_depth?): immediately after getting symbol_id for callers/callees/inheritance/imports (out=callees/base classes, in=callers/subclasses), trace static graph relations before reading multiple files; "
+    "- find_text(text, path?, language?): locate exact literals/error strings, always scoped by path/language when possible; "
+    "- read_lines(ranges=[...]): batch multiple known target ranges (up to 8 per call) to obtain citable evidence IDs. "
+    "Requirements (write ALL output text strictly in concise English): "
+    "1) script: 3-6 concise steps stating optimal tool order, key branch/default/exception verification checks, and an explicit stop condition (skip docs/changelog for non-doc questions); "
+    "2) key_facts: 3-6 concise English retrieval phrases capturing task type, mechanism, and target (no repo names or stopwords); "
+    "3) trajectory_exemplar: 1-5 minimal optimal tool steps (merge serial read_lines into batched calls, scope find_text); "
+    "4) Strict abstraction for global scope: NEVER keep repository names, file paths, line numbers, symbol_ids, evidence IDs, OR repo-specific class/method/function/parameter/config identifier names (e.g., replace concrete names with <target_class>, <target_method>, <flag_param>, <config_key>, <module_dir>; keep only standard language/stdlib/protocol terms and the 6 tool names). "
+    'Return JSON only: {"title":"...","task_type":"location|flow|exception|cross_layer|unanswerable|general",'
     '"key_facts":["..."],"script":["..."],'
     '"trajectory_exemplar":[{"step":1,"tool":"...","args_template":{},"goal":"..."}]}'
 )
 
 TOOL_GOAL_DEFAULTS = {
-    "list_files": "确认候选目录结构与语言分布，缩小检索范围",
-    "find_text": "按关键错误信息或配置字面量定位源码位置",
-    "find_definitions": "定位目标函数或类定义并获取 symbol_id",
-    "query_relations": "沿静态图谱追踪调用、导入或继承关系链",
-    "read_lines": "分段读取关键源码原文并核对条件分支与异常路径",
-    "explore_behavior": "通过行为描述综合检索候选入口、关系和源码窗口",
+    "list_files": "Confirm candidate module directories and narrow search scope",
+    "find_text": "Locate source lines by scoped error message, flag, or config literal",
+    "find_definitions": "Locate target symbol definition or file outline and obtain symbol_id",
+    "query_relations": "Trace callers, callees, inheritance, or imports along the static graph",
+    "read_lines": "Batch-read target source ranges to verify conditions, defaults, and exceptions",
+    "explore_behavior": "Retrieve candidate entry definitions, 2-hop relations, and source windows from behavior description",
 }
 
 
@@ -253,17 +256,27 @@ class MemoryBuilder:
     ) -> MemoryEntry:
         compacted = compact_trajectory(trajectory)
         task_type = task_type_override or trajectory.task_type or infer_task_type(trajectory.question)
+        extra_idents = (
+            extract_trajectory_identifiers(trajectory)
+            if entry_scope == "global"
+            else None
+        )
         if self.llm is not None:
             entry = self._distill_with_llm(
                 trajectory, compacted, entry_scope=entry_scope, task_type=task_type
             )
             if entry is not None:
-                return desensitize_entry(entry, source_repo_key=trajectory.repo_key)
+                return desensitize_entry(
+                    entry,
+                    source_repo_key=trajectory.repo_key,
+                    extra_identifiers=extra_idents,
+                )
         return desensitize_entry(
             self._distill_deterministic(
                 trajectory, compacted, entry_scope=entry_scope, task_type=task_type
             ),
             source_repo_key=trajectory.repo_key,
+            extra_identifiers=extra_idents,
         )
 
     def _distill_with_llm(
@@ -377,20 +390,20 @@ class MemoryBuilder:
         if tools_seq not in factors:
             factors.append(tools_seq)
         script = [
-            f"面对「{TASK_FACT_LABELS[task_type]}」类问题，优先按 {tools_seq} 顺序渐进查证。"
+            f"For '{TASK_FACT_LABELS[task_type]}' tasks, investigate progressively via {tools_seq}."
         ]
         for step in exemplar:
-            script.append(f"调用 {step.tool}：{step.goal}。")
+            script.append(f"Call {step.tool}: {step.goal}.")
         if task_type == "unanswerable":
-            script.append("确认多路检索均无匹配定义或文本后，如实返回 insufficient_evidence 并说明已核查范围。")
+            script.append("After confirming zero matching definitions or literals across scoped searches, return insufficient_evidence and document checked scope.")
         else:
-            script.append("核对关键分支与异常路径原文后及时收敛作答，每段仅引用本轮已读证据 ID。")
+            script.append("Verify key branches and error paths in source then stop concisely, citing only evidence IDs read in this turn.")
         return MemoryEntry(
             memory_id=f"mem_{uuid4().hex[:12]}",
             scope=entry_scope,
             repo_key=None if entry_scope == "global" else trajectory.repo_key,
             task_type=task_type,
-            title=f"{TASK_FACT_LABELS[task_type]}（{tools_seq}）",
+            title=f"{TASK_FACT_LABELS[task_type]} ({tools_seq})",
             key_facts=factors[:6],
             script=script[:6],
             trajectory_exemplar=exemplar[:5],

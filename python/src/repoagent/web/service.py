@@ -101,6 +101,7 @@ class ChatService:
         repos=None,
         graph_data_dir=None,
         model_dir=None,
+        memory_model_dir=None,
         enriched=False,
         memory_config: MemoryConfig | None = None,
         memory_db=None,
@@ -123,6 +124,9 @@ class ChatService:
             else (self.output_dir / "graph-v3").resolve()
         )
         self.model_dir = Path(model_dir).resolve() if model_dir is not None else None
+        self.memory_model_dir = (
+            Path(memory_model_dir).resolve() if memory_model_dir is not None else None
+        )
         self.enriched = bool(enriched)
         self.memory_config = memory_config or MemoryConfig()
         self.memory_db = Path(memory_db).resolve() if memory_db is not None else None
@@ -692,6 +696,7 @@ class ChatService:
                 cancelled=cancelled,
                 on_progress=progress,
                 model_dir=self.model_dir,
+                memory_model_dir=self.memory_model_dir,
                 enriched=self.enriched,
                 memory_config=self.memory_config,
                 memory_db=self.memory_db,

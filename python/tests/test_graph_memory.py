@@ -174,7 +174,7 @@ def test_avefact_hybrid_retrieval_bm25_fallback_and_modes(tmp_path):
             repo_key="demo",
             config=MemoryConfig(mode="proceduralization", scope="layered", top_k=2),
         )
-        assert meta["backend"] == "avefact_bm25_hybrid"
+        assert meta["backend"] in {"sqlite_vec_avefact_bm25", "avefact_bm25_hybrid"}
         assert len(recalled) == 2
         assert recalled[0].entry.memory_id == "mem_exc_repo"
         assert recalled[1].entry.memory_id == "mem_exc_global"
@@ -804,10 +804,10 @@ def test_prompt_and_tool_schema_upgrades_preserve_contracts():
                 f"missing description for {tool_name}.{prop_name}"
             )
 
-    assert "无需先获取 symbol_id" in MODEL_TOOL_DESCRIPTIONS["explore_behavior"]["use_when"]
+    assert "no symbol_id needed first" in MODEL_TOOL_DESCRIPTIONS["explore_behavior"]["use_when"]
     assert "path+line" in MODEL_TOOL_DESCRIPTIONS["find_definitions"]["functionality"]
     assert "target_id" in MODEL_TOOL_DESCRIPTIONS["query_relations"]["functionality"]
-    assert "8 段" in MODEL_TOOL_DESCRIPTIONS["read_lines"]["functionality"]
+    assert "up to 8" in MODEL_TOOL_DESCRIPTIONS["read_lines"]["functionality"]
 
     ws = Workspace.bind(
         {"source": type("S", (), {"commit": "a" * 40, "source_kind": "local_snapshot", "snapshot_id": "snap1"})()}
@@ -1023,3 +1023,255 @@ def test_complete_json_disables_deepseek_thinking():
     assert captured["extra_body"]["thinking"] == {"type": "disabled"}
     assert "reasoning_effort" not in captured["extra_body"]
     assert captured["max_tokens"] == 256
+
+
+def test_english_memp_prompts_query_relations_handoff_and_global_symbol_scrubbing():
+    import re
+
+    from repoagent.execution.prompt_spec import CITATION_BOUNDARY, STABLE_SYSTEM
+    from repoagent.graph_v3.answer import (
+        INSTRUCTION,
+        LEGACY_INSTRUCTION,
+        MODEL_TOOL_DESCRIPTIONS,
+    )
+    from repoagent.graph_v3.memory.builder import BUILD_SYSTEM, TOOL_GOAL_DEFAULTS
+    from repoagent.graph_v3.memory.desensitize import (
+        TASK_FACT_LABELS,
+        extract_trajectory_identifiers,
+    )
+    from repoagent.graph_v3.memory.judge import JUDGE_SYSTEM
+    from repoagent.graph_v3.memory.retrieve import KEYWORD_SYSTEM
+    from repoagent.graph_v3.memory.updater import ADJUST_SYSTEM
+    from repoagent.graph_v3.session import SCHEMAS
+
+    cjk = re.compile(r"[\u4e00-\u9fff]")
+    # 1. All active v2 prompts, tool schemas, and MemP prompts/labels are unified in English.
+    all_schema_texts = []
+    for desc, schema in SCHEMAS.values():
+        all_schema_texts.append(desc)
+        for prop in schema["properties"].values():
+            if prop.get("description"):
+                all_schema_texts.append(prop["description"])
+    for text in (
+        STABLE_SYSTEM,
+        CITATION_BOUNDARY,
+        INSTRUCTION,
+        *(v for d in MODEL_TOOL_DESCRIPTIONS.values() for v in d.values()),
+        *all_schema_texts,
+        BUILD_SYSTEM,
+        KEYWORD_SYSTEM,
+        ADJUST_SYSTEM,
+        JUDGE_SYSTEM,
+        *TASK_FACT_LABELS.values(),
+        *TOOL_GOAL_DEFAULTS.values(),
+    ):
+        assert not cjk.search(text), f"unexpected CJK in unified English prompt/label: {text[:80]}"
+
+    # 2. Explicit find_definitions -> query_relations transition cues in v2 only (LEGACY stays frozen).
+    assert "out=callees/base classes" in INSTRUCTION and "in=callers/subclasses" in INSTRUCTION
+    assert "out=callees/base classes" not in LEGACY_INSTRUCTION
+    assert "query_relations" in MODEL_TOOL_DESCRIPTIONS["find_definitions"]["use_when"]
+    assert "INHERITS" in MODEL_TOOL_DESCRIPTIONS["query_relations"]["use_when"]
+    assert "bases" in SCHEMAS["query_relations"][1]["properties"]["direction"]["description"]
+
+    # 3. Global scope scrubs repo-specific symbols while preserving tools/stdlib/protocols.
+    traj = TurnTrajectory(
+        session_id="s-abs",
+        turn_id="t-abs",
+        repo_key="github.com/getsentry/responses",
+        snapshot_id="snap",
+        commit="a" * 40,
+        question="How does AsyncioServer interact with WorkerManager and assert_all_requests_are_fired?",
+        model_id="m1",
+        steps=[
+            ToolStepSummary(
+                call_id="c1",
+                name="find_definitions",
+                arguments={"name": "add_callback"},
+                ok=True,
+                hit_count=1,
+            ),
+            ToolStepSummary(
+                call_id="c2",
+                name="find_text",
+                arguments={"text": "add_passthru", "path": "responses"},
+                ok=True,
+                hit_count=2,
+            ),
+        ],
+        execution_status="SUCCEEDED",
+        answer_status="answered",
+        citation_validation="complete",
+        tool_calls=2,
+        task_type="flow",
+    )
+    idents = extract_trajectory_identifiers(traj)
+    assert {"add_callback", "add_passthru", "AsyncioServer", "WorkerManager", "assert_all_requests_are_fired"} <= idents
+
+    raw_entry = MemoryEntry(
+        memory_id="mem_abs_1",
+        scope="global",
+        repo_key=None,
+        task_type="flow",
+        title="Trace AsyncioServer and add_callback registration",
+        key_facts=["AsyncioServer lifecycle", "assert_all_requests_are_fired default", "HTTP/1.1 handling"],
+        script=[
+            "Use find_definitions to locate add_callback and check __init__ with max_depth=2.",
+            "Call query_relations from WorkerManager before batched read_lines.",
+            "Avoid reading add_passthru by guessing fixed line ranges; preserve functools.wraps.",
+        ],
+        anti_patterns=[
+            "Do not blindly read around add_callback or assert_all_requests_are_fired without anchoring line numbers."
+        ],
+    )
+    cleaned_global = desensitize_entry(
+        raw_entry,
+        source_repo_key=traj.repo_key,
+        extra_identifiers=idents,
+    )
+    dumped = cleaned_global.model_dump_json()
+    for leaked in ("add_callback", "add_passthru", "AsyncioServer", "WorkerManager", "assert_all_requests_are_fired"):
+        assert leaked not in dumped, f"leaked repo-specific symbol in global memory: {leaked}"
+    for kept in ("find_definitions", "query_relations", "read_lines", "max_depth", "__init__", "functools.wraps", "HTTP/1.1"):
+        assert kept in dumped, f"over-scrubbed technical term: {kept}"
+
+    # Repo-scoped entry preserves repo-specific identifiers.
+    repo_entry = raw_entry.model_copy(update={"scope": "repo", "repo_key": traj.repo_key})
+    cleaned_repo = desensitize_entry(repo_entry, source_repo_key=traj.repo_key, extra_identifiers=idents)
+    assert "add_callback" in cleaned_repo.model_dump_json()
+
+
+def test_sqlite_vec_memp_vector_index_sync_and_retrieval(tmp_path):
+    pytest.importorskip("sqlite_vec")
+
+    def _unit(vals):
+        norm = math.sqrt(sum(v * v for v in vals)) or 1.0
+        return struct.pack(f"<{len(vals)}f", *(v / norm for v in vals))
+
+    class _DimEmbedder:
+        identity = "test-vec0-4d"
+
+        def embed(self, texts, *, query=False):
+            vecs = []
+            for text in texts:
+                low = text.lower()
+                if "signal" in low or "unix" in low or "windows" in low:
+                    vecs.append(_unit([1.0, 0.1, 0.0, 0.0]))
+                elif "version" in low or "package" in low:
+                    vecs.append(_unit([0.0, 0.0, 1.0, 0.1]))
+                else:
+                    vecs.append(_unit([0.1, 1.0, 0.0, 0.0]))
+            return vecs
+
+    db_path = tmp_path / "vec_mem.sqlite3"
+    embedder = _DimEmbedder()
+    with MemoryStore(db_path) as store:
+        assert store.vec_enabled is True
+        e_sig = MemoryEntry(
+            memory_id="mem_sig",
+            scope="global",
+            task_type="cross_layer",
+            title="Cross-platform signal handling",
+            key_facts=["windows vs unix signal handling", "graceful shutdown hooks"],
+            script=["Use explore_behavior then read_lines."],
+        )
+        e_ver = MemoryEntry(
+            memory_id="mem_ver",
+            scope="global",
+            task_type="location",
+            title="Locate package version",
+            key_facts=["package version constant"],
+            script=["Use list_files then find_text."],
+        )
+        store.save_entry(e_sig, fact_vectors=embedder.embed(e_sig.key_facts), embedder_id=embedder.identity)
+        store.save_entry(e_ver, fact_vectors=embedder.embed(e_ver.key_facts), embedder_id=embedder.identity)
+
+        retriever = MemoryRetriever(store, embedder=embedder)
+        cfg = MemoryConfig(mode="proceduralization", scope="global", top_k=2, min_score=0.1)
+        recalled, meta = retriever.retrieve(
+            "Why does server lifecycle use different signal handling on Windows vs Unix?",
+            repo_key=None,
+            config=cfg,
+        )
+        assert meta["backend"] == "sqlite_vec_avefact_bm25"
+        assert recalled and recalled[0].entry.memory_id == "mem_sig"
+        assert recalled[0].avefact_score is not None and recalled[0].avefact_score > 0.7
+
+        # Deprecating an entry removes its rows from memory_fact_vec_map / memory_fact_vec.
+        store.set_status("mem_sig", "deprecated", reason="test")
+        cnt = store.db.execute(
+            "SELECT COUNT(*) FROM memory_fact_vec_map WHERE memory_id='mem_sig'"
+        ).fetchone()[0]
+        assert cnt == 0
+        recalled_after, _ = retriever.retrieve(
+            "Windows vs Unix signal handling",
+            repo_key=None,
+            config=cfg,
+        )
+        assert all(item.entry.memory_id != "mem_sig" for item in recalled_after)
+
+
+def test_memory_model_dir_decouples_memp_vectors_from_repo_vectors(
+    prepared_graph, monkeypatch, capsys, tmp_path
+):
+    from pathlib import Path
+
+    pytest.importorskip("sqlite_vec")
+    root, snapshot, _ = prepared_graph
+    fake_model_dir = tmp_path / "fake-e5"
+    fake_model_dir.mkdir()
+    created_dirs = []
+
+    class _FakeE5:
+        identity = "fake-e5-4d"
+
+        def __init__(self, directory):
+            created_dirs.append(Path(directory))
+
+        def embed(self, texts, *, query=False):
+            return [struct.pack("<4f", 1.0, 0.0, 0.0, 0.0) for _ in texts]
+
+    monkeypatch.setattr("repoagent.graph_v3.cli.LocalE5", _FakeE5)
+
+    # Seed one active global memory in a separate DB.
+    mem_db = tmp_path / "mem_only.sqlite3"
+    with MemoryStore(mem_db) as store:
+        store.save_entry(
+            MemoryEntry(
+                memory_id="mem_decoupled",
+                scope="global",
+                task_type="location",
+                title="Decoupled MemP vector test",
+                key_facts=["locate authentication definition"],
+                script=["Use find_definitions then read_lines."],
+            )
+        )
+
+    # 1. `status` with --memory-model-dir keeps repo vector_state disabled!
+    assert main([
+        "--data", str(root), "--memory-model-dir", str(fake_model_dir), "status", snapshot,
+    ]) == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["vector_state"] == "disabled"
+
+    # 2. `ask` with --memory-model-dir activates sqlite_vec_avefact_bm25 for MemP without repo vectors!
+    script_file = tmp_path / "ask_script.json"
+    script_file.write_text(
+        json.dumps([read("d1", "auth.py", 1, 2), answer("E1")]),
+        encoding="utf-8",
+    )
+    assert main([
+        "--data", str(root), "ask", snapshot, "Where is auth?",
+        "--session", "decoupled-s1",
+        "--script", str(script_file),
+        "--memory-mode", "proceduralization",
+        "--memory-scope", "global",
+        "--memory-db", str(mem_db),
+        "--memory-model-dir", str(fake_model_dir),
+    ]) == 0
+    ask_out = json.loads(capsys.readouterr().out)
+    assert ask_out["execution_status"] == "SUCCEEDED"
+    assert ask_out["memory"]["backend"] == "sqlite_vec_avefact_bm25"
+    assert ask_out["memory"]["recalled"][0]["memory_id"] == "mem_decoupled"
+    assert not (root / "vectors").exists()
+    assert created_dirs and all(d == fake_model_dir for d in created_dirs)

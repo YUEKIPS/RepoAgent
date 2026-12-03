@@ -12,10 +12,12 @@ from .models import MemoryConfig, MemoryEntry, MemoryMode, RecalledMemory, TaskT
 from .store import MemoryStore
 
 KEYWORD_SYSTEM = (
-    "你是代码仓库问答的检索要素抽取器。根据用户问题，抽取 3 到 6 条简洁的"
-    "程序性任务要素短语（涵盖问题类型、关注机制和调查目标），不要包含多余解释。"
-    '只返回 JSON：{"task_type":"location|flow|exception|cross_layer|unanswerable|general",'
-    '"key_facts":["要素1","要素2"]}'
+    "You are a procedural-memory query factor extractor for code repository Q&A. "
+    "Given the user question (in any language), extract 3 to 6 concise ENGLISH procedural key_facts "
+    "describing the task type, underlying software mechanism, and investigation target. "
+    "Do NOT include repository names, concrete file paths, or filler stopwords. "
+    'Return JSON only: {"task_type":"location|flow|exception|cross_layer|unanswerable|general",'
+    '"key_facts":["english phrase 1","english phrase 2"]}'
 )
 
 
@@ -204,21 +206,39 @@ class MemoryRetriever:
 
         query_vecs: list[bytes] = []
         vectors_by_id: dict[str, list[bytes]] = {}
+        vec_scores: dict[str, float] | None = None
         backend = "bm25_only"
         if self.embedder is not None:
             try:
                 query_vecs = self.embedder.embed(factors, query=True)
                 vectors_by_id = self.ensure_entry_vectors(candidates)
-                backend = "avefact_bm25_hybrid"
+                embedder_id = getattr(
+                    self.embedder, "identity", type(self.embedder).__name__
+                )
+                if getattr(self.store, "vec_enabled", False) and query_vecs:
+                    vec_scores = self.store.vec_search_facts(
+                        query_vecs,
+                        embedder_id=embedder_id,
+                        candidate_ids={entry.memory_id for entry in candidates},
+                        per_query_k=max(48, config.top_k * 16),
+                    )
+                if vec_scores is not None:
+                    backend = "sqlite_vec_avefact_bm25"
+                else:
+                    backend = "avefact_bm25_hybrid"
             except Exception as error:
                 backend = f"bm25_fallback:{type(error).__name__}"
                 query_vecs = []
+                vec_scores = None
 
         scored: list[tuple[float, float | None, float, MemoryEntry]] = []
         for entry in candidates:
             bm25 = bm25_scores.get(entry.memory_id, 0.0)
             avefact: float | None = None
-            if query_vecs and vectors_by_id.get(entry.memory_id):
+            if vec_scores is not None and entry.memory_id in vec_scores:
+                avefact = vec_scores[entry.memory_id]
+                base = 0.72 * avefact + 0.28 * bm25
+            elif query_vecs and vectors_by_id.get(entry.memory_id):
                 avefact = avefact_similarity(query_vecs, vectors_by_id[entry.memory_id])
                 base = 0.72 * avefact + 0.28 * bm25
             else:

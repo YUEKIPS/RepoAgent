@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import json
+import os
 import sys
 from contextlib import closing
 from pathlib import Path
@@ -38,6 +39,13 @@ def _add_memory_db_arg(target):
         "--memory-db",
         type=Path,
         help="Procedural memory SQLite path (defaults to <data>/memory/procedural_memory.sqlite3)",
+    )
+    target.add_argument(
+        "--memory-model-dir",
+        dest="sub_memory_model_dir",
+        type=Path,
+        default=None,
+        help="Local E5 ONNX model directory for MemP vector retrieval only (does not build repo vectors)",
     )
 
 
@@ -241,7 +249,12 @@ def parser():
     root.add_argument(
         "--model-dir",
         type=Path,
-        help="Directory with the pinned local E5 ONNX and tokenizer files",
+        help="Directory with the pinned local E5 ONNX and tokenizer files (for repo vectors and MemP fallback)",
+    )
+    root.add_argument(
+        "--memory-model-dir",
+        type=Path,
+        help="Directory with the pinned local E5 ONNX files for MemP vector retrieval only (skips repo code vectors)",
     )
     root.add_argument(
         "--enriched",
@@ -422,10 +435,13 @@ def answer_command(command, session, root, adapter, embedder=None):
             memory_service.close()
 
 
-def memory_command(command, root, embedder=None):
+def memory_command(command, root, embedder=None, memory_embedder=None):
+    effective_mem_embedder = memory_embedder if memory_embedder is not None else embedder
     action = command.memory_action
     if action == "train":
-        return _memory_train_command(command, root, embedder=embedder)
+        return _memory_train_command(
+            command, root, embedder=embedder, memory_embedder=effective_mem_embedder
+        )
 
     mem_llm = _build_memory_llm(command)
     config = MemoryConfig(
@@ -442,7 +458,7 @@ def memory_command(command, root, embedder=None):
         root,
         db_path=getattr(command, "memory_db", None),
         config=config,
-        embedder=embedder,
+        embedder=effective_mem_embedder,
         llm=mem_llm,
     ) as service:
         if action == "list":
@@ -554,7 +570,8 @@ def memory_command(command, root, embedder=None):
     raise ValueError(f"unsupported_memory_action:{action}")
 
 
-def _memory_train_command(command, root, embedder=None):
+def _memory_train_command(command, root, embedder=None, memory_embedder=None):
+    effective_mem_embedder = memory_embedder if memory_embedder is not None else embedder
     questions = load_training_questions(command.questions_file)
     adapter = configured_adapter(command) if command.model_config else None
     mem_llm = _build_memory_llm(command, fallback_adapter=adapter)
@@ -601,7 +618,7 @@ def _memory_train_command(command, root, embedder=None):
             root,
             db_path=command.memory_db,
             config=mem_config,
-            embedder=embedder,
+            embedder=effective_mem_embedder,
             llm=mem_llm,
         ) as service,
     ):
@@ -634,9 +651,35 @@ def main(argv=None):
             argument_parser.error("ask requires a question unless --check is selected")
     root = command.data.resolve()
     try:
-        model = LocalE5(command.model_dir) if command.model_dir else None
+        resolved_model_dir = command.model_dir
+        if resolved_model_dir is None:
+            env_model_dir = os.environ.get("REPOAGENT_MODEL_DIR", "").strip()
+            if env_model_dir:
+                resolved_model_dir = Path(env_model_dir)
+        model = LocalE5(resolved_model_dir) if resolved_model_dir else None
+
+        resolved_mem_model_dir = getattr(command, "sub_memory_model_dir", None) or command.memory_model_dir
+        if resolved_mem_model_dir is None:
+            env_mem_dir = os.environ.get("REPOAGENT_MEMORY_MODEL_DIR", "").strip()
+            if env_mem_dir:
+                resolved_mem_model_dir = Path(env_mem_dir)
+        if resolved_mem_model_dir is not None:
+            memory_model = (
+                model
+                if (
+                    model is not None
+                    and resolved_model_dir is not None
+                    and resolved_mem_model_dir.resolve() == resolved_model_dir.resolve()
+                )
+                else LocalE5(resolved_mem_model_dir)
+            )
+        else:
+            memory_model = model
+
         if command.command == "memory":
-            return memory_command(command, root, embedder=model)
+            return memory_command(
+                command, root, embedder=model, memory_embedder=memory_model
+            )
         adapter = (
             configured_adapter(command)
             if command.command == "ask" and command.model_config
@@ -730,7 +773,7 @@ def main(argv=None):
                     return 0 if result["ok"] else 2
                 if command.command in {"ask", "citation", "report"}:
                     return answer_command(
-                        command, session, root, adapter, embedder=model
+                        command, session, root, adapter, embedder=memory_model
                     )
                 ok = True
                 with command.file.open(encoding="utf-8-sig") as replay:
