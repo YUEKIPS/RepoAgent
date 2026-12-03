@@ -411,7 +411,15 @@ class ChatCompletionsAdapter:
         if resolved_max is not None:
             payload["max_tokens"] = resolved_max
         extra = json.loads(json.dumps(self.config.generation.extra_body))
-        extra.update(self.config.capabilities.thinking_body(self.native_thinking))
+        thinking_mode = (
+            "off"
+            if (
+                self.config.capabilities.can_disable_thinking
+                and self.config.capabilities.thinking_format == "deepseek"
+            )
+            else self.native_thinking
+        )
+        extra.update(self.config.capabilities.thinking_body(thinking_mode))
         if extra:
             payload["extra_body"] = extra
         effective_timeout = self.request_timeout if timeout is None else timeout

@@ -983,3 +983,43 @@ def test_prompt_profile_legacy_vs_v2_wire_isolation(prepared_graph, capsys, tmp_
     ]) == 0
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out["execution_status"] == "SUCCEEDED"
+
+
+def test_complete_json_disables_deepseek_thinking():
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from repoagent.models.chat_completions import ChatCompletionsAdapter
+    from repoagent.models.config import ModelConfig
+
+    cfg_path = Path(__file__).resolve().parents[2] / "config" / "deepseek-model.example.json"
+    cfg = ModelConfig.model_validate_json(cfg_path.read_text(encoding="utf-8"))
+    captured = {}
+
+    class _FakeCompletions:
+        async def create(self, **kwargs):
+            captured.update(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content='{"ok": true}'))]
+            )
+
+    class _FakeClient:
+        chat = SimpleNamespace(completions=_FakeCompletions())
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    adapter = ChatCompletionsAdapter(
+        cfg,
+        api_key="dummy-key",
+        native_thinking="high",
+        client_factory=lambda _timeout: _FakeClient(),
+    )
+    out = adapter.complete_json("sys", "usr", max_tokens=256)
+    assert out == {"ok": True}
+    assert captured["extra_body"]["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in captured["extra_body"]
+    assert captured["max_tokens"] == 256
