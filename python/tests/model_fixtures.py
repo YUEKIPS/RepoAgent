@@ -13,7 +13,6 @@ from repoagent.execution.model_session import ModelSession
 from repoagent.execution.usage_store import UsageStore
 from repoagent.models.chat_completions import ChatCompletionsAdapter
 from repoagent.models.config import ModelConfig
-from repoagent.tools.protocol import ARGUMENTS
 
 
 def model_config(**changes):
@@ -38,16 +37,6 @@ def response(content=None, *, calls=None, finish="stop", usage=True):
                     for key in ("repo_id", "source_kind", "snapshot_id", "source_version_id", "commit", "path"):
                         citation.pop(key, None)
             content = json.dumps(obj)
-    if calls:
-        for item in calls:
-            try:
-                params = json.loads(item["function"]["arguments"])
-            except (ValueError, KeyError, TypeError):
-                continue
-            argument_type = ARGUMENTS.get(item.get("function", {}).get("name"))
-            if isinstance(params, dict) and argument_type and "repo_id" in argument_type.model_fields:
-                params.setdefault("repo_id", "fixture")
-                item["function"]["arguments"] = json.dumps(params)
     value = {
         "id": "completion-test",
         "object": "chat.completion",

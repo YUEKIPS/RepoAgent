@@ -56,7 +56,7 @@ function cardVersion(job) {
 
 const errors = {stale_session_parent:"会话已有新的问答，已刷新记录；请核对后重新发送。",workspace_version_conflict:"会话版本不一致，请重新选择会话。",session_repository_conflict:"问题仓库与会话不一致。",workspace_snapshot_unavailable:"原仓库版本暂不可用，请恢复原快照或新建会话；旧回答仍可查看。",conversation_storage_requires_review:"会话保存异常，请导出记录并检查本地存储后再继续。",interrupted_review_usage_before_retry:"上次任务因服务中断而停止；请核查用量记录，不会自动重发。",model_source_changed:"模型来源已在其他页面切换；已更新连接，请核对后重新发送。",model_source_unavailable:"当前服务未配置此模型来源。",task_already_running:"已有任务运行中，请等待或停止后再提问。",request_id_conflict:"请求编号冲突，未发送新任务。",saved_request_id_already_exists:"该请求已有保存记录，未重复执行。",session_token_required:"会话已变更，请刷新页面。",invalid_request_or_unavailable_source:"输入无效或引用源码暂不可用，请核对快照。"};
 class ApiError extends Error { constructor(message,status,code) {super(message);this.status=status;this.code=code;} }
-Object.assign(errors,{checkpoint_expired:'原任务期限已过，不能继续；可另开问题。',checkpoint_usage_unknown:'原请求发送或用量尚未核清，不能自动重发。',checkpoint_response_unavailable:'原请求已有用量记录但完整响应未保存，不能自动重新生成。',source_operation_unsettled:'源码操作中断于未结算边界，不能安全自动重复。',checkpoint_configuration_mismatch:'模型或执行配置已变化，不能恢复原任务。',checkpoint_integrity_or_source_unavailable:'检查点或原固定源码无法完整核验，未继续执行。',checkpoint_unavailable:'没有可恢复的完整检查点。',checkpoint_clock_changed:'系统时钟发生明显变化，未延长原任务期限。',task_not_resumable:'此任务已经完成或没有可恢复状态。'});
+Object.assign(errors,{graph_v3_single_repository_only:'当前 Graph v3 后端每次对话仅支持选择 1 个固定仓库版本。',checkpoint_expired:'原任务期限已过，不能继续；可另开问题。',checkpoint_usage_unknown:'原请求发送或用量尚未核清，不能自动重发。',checkpoint_response_unavailable:'原请求已有用量记录但完整响应未保存，不能自动重新生成。',source_operation_unsettled:'源码操作中断于未结算边界，不能安全自动重复。',checkpoint_configuration_mismatch:'模型或执行配置已变化，不能恢复原任务。',checkpoint_integrity_or_source_unavailable:'检查点或原固定源码无法完整核验，未继续执行。',checkpoint_unavailable:'没有可恢复的完整检查点。',checkpoint_clock_changed:'系统时钟发生明显变化，未延长原任务期限。',task_not_resumable:'此任务已经完成或没有可恢复状态。'});
 function node(tag, text, cls) { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; }
 async function api(path, body) {
   const res = await fetch(path, {method:body === undefined ? "GET" : "POST", headers:{"X-RepoAgent-Token":token, ...(body === undefined ? {} : {"Content-Type":"application/json"})}, body:body === undefined ? undefined : JSON.stringify(body)});
@@ -68,7 +68,7 @@ function showError(err) {if($("new-session-dialog")?.open){$("new-session-error"
 function workspaceLabel(workspace) {return workspace?.repositories?.map(r=>`${configuration?.repositories?.find(repo=>repo.id===r.repository)?.name || r.repository} @ ${r.commit.slice(0,12)}`).join(" ＋ ") || "";}
 function jobScope(job) {return job.workspace ? workspaceLabel(job.workspace) : `${job.repository} @ ${job.commit.slice(0,12)}`;}
 function chosenRepositories() {return LibraryUI.chosen();}
-const limitFields = {"limit-recent-turns":"recent_turns","limit-summary-output":"summary_output_tokens","limit-cold-catalog":"cold_catalog_bytes","limit-input":"max_input_estimate","limit-model":"max_model_requests","limit-tools":"max_tool_calls","limit-seconds":"deadline_seconds","limit-output":"max_output_estimate","limit-plan-output":"plan_output_estimate"};
+const limitFields = {"limit-recent-turns":"recent_turns","limit-input":"max_input_estimate","limit-model":"max_model_requests","limit-tools":"max_tool_calls","limit-seconds":"deadline_seconds","limit-output":"max_output_estimate"};
 function limitSchema(field) {const schema=configuration.limits_schema.properties[field];return schema?.anyOf ? {...schema.anyOf.find(s=>s.type==="integer" || s.type==="number"),default:schema.default} : schema;}
 function syncThinkingOptions() {
   const old=$('native-thinking').value;
@@ -81,28 +81,26 @@ function resetLimits() {
   $("output-mode").value="auto";
   syncThinkingOptions();$("native-thinking").value="default";
   for (const [id,field] of Object.entries(limitFields)) {
-    const schema=limitSchema(field), input=$(id);if(!schema) continue;
+    const schema=limitSchema(field), input=$(id);if(!schema || !input) continue;
     input.min=schema.minimum ?? schema.exclusiveMinimum + 0.1;
-    const output=['max_output_estimate','plan_output_estimate'].includes(field);
+    const output=field==='max_output_estimate';
     input.max=output ? (configuration.model_capabilities?.max_output_tokens ?? '') : (schema.maximum ?? ''); input.title=field==='deadline_seconds'?'留空不限时；单次请求等待单独设置':output?'留空采用自动或通用额度':`默认 ${schema.default}；上限 ${schema.maximum}`; input.step=field === "deadline_seconds" ? "any" : "1";
     input.value=schema.default ?? '';
   }
   busy();
-  if($('summary-enabled')) $('summary-enabled').checked=true;
   if($('stream-enabled')) $('stream-enabled').checked=true;
 }
 function taskLimits() {
   const limits={};
   for (const [id,field] of Object.entries(limitFields)) {
+    const input=$(id);if(!input) continue;
     if(field==='max_output_estimate' && $('output-mode').value==='auto') {limits[field]=null;continue;}
-    if(field==='plan_output_estimate' && !$(id).value) {limits[field]=null;continue;}
-    if(field==='deadline_seconds' && !$(id).value) {limits[field]=null;continue;}
-    const value=Number($(id).value), schema=limitSchema(field);if(!schema) continue;
-    const maximum=['max_output_estimate','plan_output_estimate'].includes(field)?configuration.model_capabilities?.max_output_tokens:schema.maximum;
-    if (!$(id).value || !Number.isFinite(value) || (maximum!=null && value > maximum) || value <= (schema.exclusiveMinimum ?? -Infinity) || value < (schema.minimum ?? -Infinity) || (field !== "deadline_seconds" && !Number.isInteger(value))) throw new Error("请检查运行设置的数值范围。");
+    if(field==='deadline_seconds' && !input.value) {limits[field]=null;continue;}
+    const value=Number(input.value), schema=limitSchema(field);if(!schema) continue;
+    const maximum=field==='max_output_estimate'?configuration.model_capabilities?.max_output_tokens:schema.maximum;
+    if (!input.value || !Number.isFinite(value) || (maximum!=null && value > maximum) || value <= (schema.exclusiveMinimum ?? -Infinity) || value < (schema.minimum ?? -Infinity) || (field !== "deadline_seconds" && !Number.isInteger(value))) throw new Error("请检查运行设置的数值范围。");
     limits[field]=value;
   }
-  limits.summary_enabled=$('summary-enabled')?.checked ?? true;
   limits.stream=$('stream-enabled')?.checked ?? true;
   return limits;
 }
@@ -124,7 +122,7 @@ function busy() {
   $("toggle-model-source").disabled = !configuration || sources.length < 2 || running || !!pending || switchingSource;
   $("cancel").hidden = !running;$("cancel").textContent="停止正在运行的任务"; $("retry").hidden = !pending;
   $("mode").disabled = running || !!pending || switchingSource;
-  for(const id of [...Object.keys(limitFields),"answer-style","native-thinking","output-mode","reset-limits","summary-enabled","stream-enabled","auto-resume"]) $(id).disabled = !configuration || running || !!pending || switchingSource;
+  for(const id of [...Object.keys(limitFields),"answer-style","native-thinking","output-mode","reset-limits","stream-enabled","auto-resume"]) if($(id)) $(id).disabled = !configuration || running || !!pending || switchingSource;
   if($('output-mode').value==='auto') $('limit-output').disabled=true;
   if(configuration)LibraryUI.busy();
 }
@@ -134,6 +132,11 @@ syncThinkingOptions();
 $("model-name").textContent=configuration.model;$("connection-badge").textContent=configuration.simulated ? "模拟" : "真实模型";$("budget-label").textContent=configuration.simulated?'预设脚本响应 · 不调用外部模型':'记录实际token · 不计算估算费用';$("notice").textContent=configuration.simulated ? "模拟模式：预设脚本只用于验收，请使用匹配的演示问题；不会理解任意新问题。" : "问题、所需历史与选中源码发送至当前模型，费用由配置的API账户承担。";
   $("notice").className=configuration.simulated ? "notice simulated-notice" : "notice";
   $("toggle-model-source").textContent=configuration.simulated ? "切换到真实模型" : "切换到模拟模式";
+  if($("engine-memory-status")) {
+    const mem=configuration.memory || {mode:"off"};
+    const memText=mem.mode && mem.mode!=="off" ? `${mem.mode}（scope=${mem.scope || "layered"} · top_k=${mem.top_k ?? 3} · update=${mem.update || "off"}）` : "未启用（off）";
+    $("engine-memory-status").textContent=`推理引擎：${configuration.engine || "graph_v3"} · 程序性记忆（MemP）：${memText}`;
+  }
 }
 async function switchModelSource() {
   if(!configuration || switchingSource || pending || hasRunning() || (configuration.model_sources || []).length < 2) return;

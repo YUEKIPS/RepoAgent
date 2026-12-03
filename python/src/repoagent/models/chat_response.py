@@ -5,18 +5,11 @@ import json
 from pydantic import ValidationError
 
 from repoagent.execution.contracts import (
-    CitationPatch,
-    ContentReview,
     ModelCallRecord,
     ModelResponse,
     ParagraphAnswer,
-    Plan,
-    SummaryResult,
     ToolCall,
-    WireAnswer,
-    materialize_answer,
 )
-from repoagent.execution.delivery.repair import is_citation_patch
 from repoagent.models.base import CallOutcome, ModelServiceError
 from repoagent.models.response_json import (
     decode_response_json,
@@ -148,42 +141,15 @@ def decode_chat_completion(result, request, record, config, native_thinking):
             raise ModelServiceError(code="empty_model_response")
         raw, normalized = decode_response_json(
             message.content,
-            recover_controls=request.stage in {"act", "answer"} and not is_citation_patch(request.repair_feedback),
+            recover_controls=True,
         )
         if normalized:
             record.response_recovery = "json_string_control_characters"
-        # 只接受当前直接对象；内部响应类型不属于模型线格式。
-        if is_citation_patch(request.repair_feedback):
-            response = ModelResponse(kind="citation_patch", citation_patch=CitationPatch.model_validate(raw))
-            record.response_shape = "citation_patch_object"
-        elif request.stage == "summary":
-            response = ModelResponse(kind="summary", summary=SummaryResult.model_validate(raw))
-            record.response_shape = "summary_object"
-        elif request.stage == "plan":
-            response = ModelResponse(kind="plan", plan=Plan.model_validate(raw))
-            record.response_shape = "plan_object"
-        elif request.cite_by_id:
-            response = ModelResponse(kind="paragraph_answer", paragraph_answer=ParagraphAnswer.model_validate(raw))
-            record.response_shape = "answer_with_paragraph_evidence"
-        elif request.stage == "review":
-            response = ModelResponse(kind="review", review=ContentReview.model_validate(raw))
-            record.response_shape = "review_object"
-        else:
-            response = ModelResponse(
-                kind="answer", answer=materialize_answer(WireAnswer.model_validate(raw), request.evidence)
-            )
-            record.response_shape = "answer_object"
-        expected = "answer"
-        if is_citation_patch(request.repair_feedback):
-            expected = "citation_patch"
-        elif request.cite_by_id:
-            expected = "paragraph_answer"
-        elif request.stage in {"plan", "summary"} or (
-            request.stage == "review" and not request.cite_by_id
-        ):
-            expected = request.stage
-        if response.kind != expected:
-            raise ModelServiceError(code="unexpected_model_response")
+        response = ModelResponse(
+            kind="paragraph_answer",
+            paragraph_answer=ParagraphAnswer.model_validate(raw),
+        )
+        record.response_shape = "answer_with_paragraph_evidence"
         return CallOutcome(response, record, protocol_state)
     except ModelServiceError as error:
         error.protocol_state = protocol_state

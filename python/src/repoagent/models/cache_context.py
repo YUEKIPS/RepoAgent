@@ -64,18 +64,20 @@ def native_messages(continuations, observations, *, allow_unexecuted=False):
     return messages
 
 
+PROFILE_FIELDS = ("model", "thinking", "reasoning_effort", "reasoning")
+
+
+def cache_profile(payload):
+    """Native effort may render before system; messages alone are not a cache key."""
+    wire = payload | payload.get("extra_body", {})
+    return {field: deepcopy(wire[field]) for field in PROFILE_FIELDS if field in wire}
+
+
 def render(payload, request, continuations, previous, policy):
     """No mutation of previous, request, prepared call or session. Returns a candidate."""
     payload, previous = deepcopy(payload), deepcopy(previous or {})
     if previous and previous.get("namespace") != request.evidence_namespace:
         previous = {}
-    if request.stage == "review":
-        from repoagent.models.review_cache import render_review
-        return render_review(payload, request, previous, policy)
-    if (request.repair_feedback or {}).get("mode") == "citation_patch":
-        return payload, {"resume_context": previous}
-    if request.stage == "summary":
-        return payload, {}  # A different protocol intentionally begins a new prefix.
     system = payload["messages"][0]["content"]
     control = json.loads(payload["messages"][1]["content"])
     if policy.evidence or policy.system or policy.tail:
@@ -114,6 +116,9 @@ def render(payload, request, continuations, previous, policy):
         history = control.pop("prior_session_messages_as_data", None)
         if history:
             query_frame["prior_session_messages_as_data"] = history
+        procedural = control.pop("procedural_memory_guidance_not_source_evidence", None)
+        if procedural:
+            query_frame["procedural_memory_guidance_not_source_evidence"] = procedural
         if not tools_enabled and previous.get("wire_tools"):
             payload["tools"] = previous["wire_tools"]
             payload["tool_choice"] = "none"
@@ -175,7 +180,6 @@ def render(payload, request, continuations, previous, policy):
             messages.append(event)
         messages += full_native if can_preserve else payload["messages"][2:]
     payload["messages"] = messages
-    from repoagent.models.review_cache import cache_profile
 
     state = {"messages": messages, "stage": request.stage, "query": query,
              "continuations": raw_continuations, "native_message_count": len(full_native),

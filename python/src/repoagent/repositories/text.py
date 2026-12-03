@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from hashlib import sha256
 
 from repoagent.repositories.github import GitHubError
-from repoagent.snapshots.java import MAX_FILE_BYTES
 from repoagent.snapshots.repository import safe_relative
+from repoagent.snapshots.symbols import MAX_FILE_BYTES
 
 DECODER_VERSION = "source-text-v2-auto"
 SUPPORTED_DECODERS = frozenset({DECODER_VERSION})

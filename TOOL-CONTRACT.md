@@ -1,34 +1,30 @@
-# 工具协议v17：搜索范围、返回模式与导航身份
+# RepoAgent `graph_v3` 工具与证据契约
 
-2026-11-17。对应0.14.5，执行v41、主提示v26保持。工具名仍为既有7个；本协议不增加额外复核，也不执行目标仓库代码。
+当前主链路（`repoagent` CLI、`repoagent-graph` 与 `repoagent web`）统一运行在固定版本只读代码图谱引擎 `graph_v3` 之上，不执行或修改目标仓库代码。
 
-## 搜索合同
+## 6 个只读调查工具
 
-`search_code`保留`queries`（1～3个字面词）、`kind=text/path/symbol`、`limit`、`cursor`和工作区`repo_id`。新增：
+工具声明定义于 `repoagent/graph_v3/session.py`，模型侧说明定义于 `repoagent/graph_v3/answer.py`：
 
-- `path`：可选安全相对文件或目录；目录按完整路径段包含后代，`src`不包含`src2`。允许目录末尾单个`/`，空值表示原全局范围。绝对路径、穿越、反斜线和Windows流路径仍拒绝。
-- `output_mode`：默认`content`返回候选位置／片段；`files_with_matches`按文件去重；`count`按文件返回`match_count`。文件模式的页限作用于文件，内容模式作用于命中。
+1. **`list_files(path?, pattern?, language?, depth?, limit?, cursor?)`**
+   - 按目录、glob 模式、语言或深度列出仓库文件路径与图谱覆盖状态，用于模块缩域。
+2. **`find_text(text, path?, language?, limit?, cursor?)`**
+   - 按原样字面量（区分大小写）查找匹配行与预览；支持 `path` / `language` 过滤以避开无关测试和文档。
+3. **`find_definitions(name?, path?, line?, limit?, cursor?)`**
+   - 支持三种模式并返回定义位置及 64 位 `symbol_id`：按 `name` 查定义（可配 `path`）、仅传 `path` 列出全文件定义大纲、或传 `path + line`（与 `name` 互斥）定位包裹该行的最内层声明。
+4. **`query_relations(symbol_id, target_id?, direction?, kinds?, max_depth?)`**
+   - 基于静态代码图谱查询 `CALLS / IMPORTS / INHERITS / CONTAINS` 关系，支持 `direction="out"`（被调/依赖目标）与 `direction="in"`（调用/继承来源）、`max_depth`（1–3 跳）及 `target_id`（求两符号最短静态关系路径）。
+5. **`read_lines(ranges=[{path, start_line, end_line, cursor?}])`**
+   - 批量读取固定版本的源码原文（单次最多 8 段，单次总字节预算 16 KiB），返回可引用的 `evidence_ids` 及截断时的 `next_cursor`。
+6. **`explore_behavior(question, keywords?, symbol_ids?, path?)`**
+   - 开放式机制/原理/跨文件问题的综合检索入口（唯一必填 `question`，`symbol_ids` 可选）；单次调用自动完成词法 FTS5 / 可选 LocalE5 向量检索 + 精确锚点 + 2 跳静态图谱扩展，并直接产出带 `evidence_ids` 的多文件源码片段。
 
-文本匹配忽略大小写召回，原大小写命中加分；符号对裸名／所属声明限定名精确匹配优先。多查询词分别排序、轮流合并并去重。首尾空白统一去除，不解释正则或glob。两后端共用`tools/search.py`，各自只提供权限范围内的数据。
+## 段落引用与证据边界（`graph-answer-v3`）
 
-`match_count`计唯一匹配行（text）、文件（path）或声明（symbol），不是词出现次数；同一行命中多个查询词只计一次。`file_count`计不同文件。计数在当前已搜索范围内完整计算后才分页，不能把页长当总量。
+- 仅 `read_lines` 与 `explore_behavior` 投影写入 `qa_evidence` 的原文片段会获得 `E1 / E2 / ...` 证据 ID，并出现在最新 `host_control.citation_policy.allowed_source_evidence_ids` 中。
+- 模型输出 `ParagraphAnswer` JSON（`answer_status`、`paragraphs[{paragraph_id, markdown, evidence_ids}]`、`limitations`）；宿主校验全部 `evidence_ids` 后统一渲染行号与源码链接，Web 服务进一步封装为 `Result(schema_version="result-v3")`。
 
-`count_scope=prepared_readable_files`表示本地快照已准备的可读文件；GitHub按需正文／声明为`cached_indexed_files`，路径为`fixed_allowed_catalog`。过滤和计数不主动下载正文。覆盖不完整、来源限制和未命中提示保留；多仓`search_summary`分别保留各仓范围与计数，获取受限的仓库没有零计数伪装。
+## 程序性记忆（MemP）注入契约
 
-## 路由、分页与证据
-
-新范围／非内容模式的本地返回游标绑定固定快照、规范化查询词、kind、path和mode；默认无范围内容模式保留原整数游标。GitHub游标继续绑定版本、查询和索引代次；新缓存导致代次变化时返回`cursor_stale`。多仓游标继续绑定工作区、查询、索引代次与各仓偏移。上下文裁剪续页使用同一规范化合同，不会将内容行偏移当文件偏移。
-
-搜索候选始终不是可引用原文。`read_file`的200行／16KiB、完整行证据、来源绑定、`expand_evidence`的当前输入引用清单保持。获取声明、文件轮廓及任务笔记各自职责保留。
-
-## 紧凑反馈与审计
-
-`ToolPipeline`仅在模型可见导航观测中调用`compact_navigation`；同仓至少两条命中携带相同固定身份时，身份归组至`sources[repo_id]`，每条仍保留`repo_id`。单条命中、无重复身份或身份冲突的条目保留原字段，不为已有紧凑结果添加空壳。路径、行号、片段、计数、游标和限制保持。不同仓即使同一快照也分别标识。
-
-原始`ToolOutcome`仍逐字保存在会话事件`raw_outcome`／轨迹中。压力预览保留来源归组和计数；它既不生成证据，也不扩大引用清单。主提示、模型—工具循环、复核触发规则及预算不变；工具description和schema随协议升级。
-
-## 模块依赖
-
-`protocol.SearchArgs`、`SnapshotTools`、`RepositoryTools`与`WorkspaceTools`共享搜索规范化；本地和远端的匹配／排序／模式输出也共享。后端负责可读范围及原有分页／完整性；工作区负责多仓身份及公平合并；注册器负责可见投影；执行管线负责原始／可见观测分离。没有新增第三方依赖。
-
-本快照使用独立数据目录，不自动迁移旧公开发行数据库。工具注册指纹改变，旧协议执行检查点不续跑。实际成本与质量取决于模型、问题和取证路径，本工具协议不承诺固定节省或评分收益。正则、glob、上下文行与更大读取上限未包含在本版。
+- 默认 `--memory-mode off`（零注入、零改动）；开启后，检索出的历史策略条目以 `procedural_memory_guidance_not_source_evidence`（含四步 `usage_note` 与 `entries`）写入首轮 `query_frame`，跨工具轮次不变以保护 KV Prefix Cache。
+- 程序性记忆仅提供工具选择、验证维度与避坑参考，**绝不是本仓源码证据**，严禁被当作 `evidence_ids` 引用。

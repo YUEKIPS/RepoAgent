@@ -2,10 +2,11 @@
 
 import time
 
-from repoagent.execution.runtime import PROTOCOL_VERSION
 from repoagent.execution.usage_store import UsageStore
 from repoagent.models.base import configuration_id
 from repoagent.models.factory import create_adapter
+
+PROTOCOL_VERSION = "controlled-execution-v41-unified-thinking"
 
 
 class RecoveryCoordinator:

@@ -41,8 +41,8 @@ SCHEMAS = {
         "按目录、路径模式或语言列出文件路径。返回匹配路径、可读状态、图谱覆盖状态与续页位置。",
         object_schema(
             {
-                "path": PATH,
-                "pattern": PATH,
+                "path": PATH | {"description": "起始目录"},
+                "pattern": PATH | {"description": "glob模式"},
                 "language": LANGUAGE,
                 "depth": {"type": "integer", "minimum": 0, "maximum": 100},
                 **PAGE_FIELDS,
@@ -53,8 +53,8 @@ SCHEMAS = {
         "查找原样文本在可读文件中出现的位置。返回匹配行、字节列、覆盖范围和续页位置。",
         object_schema(
             {
-                "text": {"type": "string", "minLength": 1, "maxLength": 1000},
-                "path": PATH,
+                "text": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "原样字面量"},
+                "path": PATH | {"description": "优先填目录/文件缩域"},
                 "language": LANGUAGE,
                 **PAGE_FIELDS,
             },
@@ -65,9 +65,9 @@ SCHEMAS = {
         "按符号名查定义，按文件列定义，或用文件和行号定位包含该行的最内层声明。返回符号 ID 和定义位置。",
         object_schema(
             {
-                "name": {"type": "string", "minLength": 1, "maxLength": 512},
-                "path": PATH,
-                "line": LINE,
+                "name": {"type": "string", "minLength": 1, "maxLength": 512, "description": "符号名(与line互斥)"},
+                "path": PATH | {"description": "文件或目录;仅path列大纲"},
+                "line": LINE | {"description": "行号(须配path且勿传name)"},
                 **PAGE_FIELDS,
             }
         ),
@@ -76,9 +76,9 @@ SCHEMAS = {
         "从已知符号按方向和关系类型查静态关系，可指定最大深度或第二个符号 ID。返回关系端点、发生位置和覆盖。",
         object_schema(
             {
-                "symbol_id": ID,
-                "target_id": ID,
-                "direction": {"enum": ["in", "out"]},
+                "symbol_id": ID | {"description": "起点symbol_id"},
+                "target_id": ID | {"description": "可选终点ID(最短路)"},
+                "direction": {"enum": ["in", "out"], "description": "out=被调;in=调用方"},
                 "kinds": {
                     "type": "array",
                     "items": {"enum": list(EDGE_TYPES)},
@@ -86,7 +86,7 @@ SCHEMAS = {
                     "maxItems": 4,
                     "uniqueItems": True,
                 },
-                "max_depth": {"type": "integer", "minimum": 1, "maximum": 3},
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 3, "description": "1-3跳"},
             },
             ("symbol_id",),
         ),
@@ -99,6 +99,7 @@ SCHEMAS = {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 8,
+                    "description": "批量区间(最多8段)",
                     "items": object_schema(
                         {
                             "path": PATH,
@@ -117,14 +118,15 @@ SCHEMAS = {
         "行为的实现入口或关键链路尚不明确时，从问题找候选入口并返回关联定义、静态关系和原文。",
         object_schema(
             {
-                "question": {"type": "string", "minLength": 1, "maxLength": 2400},
+                "question": {"type": "string", "minLength": 1, "maxLength": 2400, "description": "行为问题(唯一必填)"},
                 "keywords": {
                     "type": "array",
                     "maxItems": 8,
                     "items": {"type": "string", "minLength": 1, "maxLength": 160},
+                    "description": "可选关键词",
                 },
-                "symbol_ids": {"type": "array", "maxItems": 8, "items": ID},
-                "path": PATH,
+                "symbol_ids": {"type": "array", "maxItems": 8, "items": ID, "description": "可选(入口不明不传)"},
+                "path": PATH | {"description": "可选缩域目录"},
             },
             ("question",),
         ),

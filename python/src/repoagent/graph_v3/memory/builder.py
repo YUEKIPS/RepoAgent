@@ -1,0 +1,573 @@
+"""MemP Build (Proceduralization): citation-anchored compaction, distillation, and dedup."""
+
+import json
+from uuid import uuid4
+
+from repoagent.graph_v3.index import json_text
+
+from .desensitize import (
+    TASK_FACT_LABELS,
+    desensitize_arguments,
+    desensitize_entry,
+    extract_heuristic_factors,
+    has_repo_specific_structure,
+    infer_task_type,
+)
+from .llm import MemoryLLM
+from .models import (
+    EntryScope,
+    MemoryConfig,
+    MemoryEntry,
+    MemoryScope,
+    TaskType,
+    ToolStepSummary,
+    TrajectoryStep,
+    TurnTrajectory,
+    utc_now,
+)
+from .retrieve import MemoryRetriever, avefact_similarity
+from .store import MemoryStore
+
+BUILD_SYSTEM = (
+    "你是 RepoAgent graph_v3 的程序性记忆（Procedural Memory）蒸馏器。请将一次高质量代码仓库问答轨迹"
+    "提炼为可复用的 Proceduralization（高层抽象脚本 + 精简最优工具调用骨架）。"
+    "工具能力画像（提炼时须遵循其最佳实践，做规范化重构而非机械照搬原始绕路）："
+    "- explore_behavior(question, keywords?, path?, symbol_ids?)：开放机制/入口不明/跨文件问题首选，一次返回候选定义、2 跳关系和带证据 ID 的原文（无需先有 symbol_id）；"
+    "- list_files(path?, pattern?, language?, depth?)：确认模块目录与缩域；"
+    "- find_definitions(name? | path | path+line)：按名查定义、仅 path 列文件大纲、path+line 查最内层声明获取 symbol_id；"
+    "- query_relations(symbol_id, target_id?, direction=in|out, kinds?, max_depth?)：沿静态图谱追踪调用/继承/导入链路；"
+    "- find_text(text, path?, language?)：按字面量/错误消息查位置，须尽量带 path/language 缩域；"
+    "- read_lines(ranges=[...])：将多个已知目标合并为单次批量读取（最多 8 段）并获取可引用证据 ID。"
+    "要求：1) script 为 3-6 条简洁步骤，写明最优工具选择顺序、关键分支/异常查证深度与明确收敛停止条件（非文档题不浏览 docs/changelog）；"
+    "2) key_facts 为 3-6 条供向量检索的核心任务要素短语（不含具体仓库名与停用词）；"
+    "3) trajectory_exemplar 为 1-5 步精简最优工具调用模板（合并零碎 read_lines 为批量读取，缩域 find_text）；"
+    "4) global 作用域必须完全脱敏，不得保留具体仓库名、文件路径、行号、symbol_id 或证据 ID。"
+    '只返回 JSON：{"title":"...","task_type":"location|flow|exception|cross_layer|unanswerable|general",'
+    '"key_facts":["..."],"script":["..."],'
+    '"trajectory_exemplar":[{"step":1,"tool":"...","args_template":{},"goal":"..."}]}'
+)
+
+TOOL_GOAL_DEFAULTS = {
+    "list_files": "确认候选目录结构与语言分布，缩小检索范围",
+    "find_text": "按关键错误信息或配置字面量定位源码位置",
+    "find_definitions": "定位目标函数或类定义并获取 symbol_id",
+    "query_relations": "沿静态图谱追踪调用、导入或继承关系链",
+    "read_lines": "分段读取关键源码原文并核对条件分支与异常路径",
+    "explore_behavior": "通过行为描述综合检索候选入口、关系和源码窗口",
+}
+
+
+def _step_input_paths(step: ToolStepSummary) -> set[str]:
+    args = step.arguments or {}
+    paths: set[str] = set()
+    if isinstance(args.get("path"), str) and args["path"]:
+        paths.add(args["path"])
+    for item in args.get("ranges") or []:
+        if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]:
+            paths.add(item["path"])
+    return paths
+
+
+def _step_input_symbols(step: ToolStepSummary) -> set[str]:
+    args = step.arguments or {}
+    symbols: set[str] = set()
+    for key in ("symbol_id", "target_id"):
+        val = args.get(key)
+        if isinstance(val, str) and val:
+            symbols.add(val)
+    for item in args.get("symbol_ids") or []:
+        if isinstance(item, str) and item:
+            symbols.add(item)
+    return symbols
+
+
+def _fold_consecutive_steps(
+    steps: list[ToolStepSummary], *, terminal_call_ids: set[str] | None = None
+) -> list[ToolStepSummary]:
+    terminal = terminal_call_ids or set()
+    folded: list[ToolStepSummary] = []
+    for step in steps:
+        if folded:
+            prev = folded[-1]
+            # Collapse consecutive read_lines touching the exact same path set.
+            if (
+                step.name == "read_lines"
+                and prev.name == "read_lines"
+                and _step_input_paths(step)
+                and _step_input_paths(step) == _step_input_paths(prev)
+            ):
+                continue
+            # Collapse consecutive non-terminal same-tool navigation bursts (e.g. 6x find_text).
+            if (
+                step.name == prev.name
+                and step.name != "read_lines"
+                and step.call_id not in terminal
+                and prev.call_id not in terminal
+            ):
+                continue
+        folded.append(step)
+    return folded
+
+
+def _cap_compacted_steps(
+    folded: list[ToolStepSummary],
+    *,
+    terminal_call_ids: set[str],
+    max_steps: int = 6,
+) -> list[ToolStepSummary]:
+    if len(folded) <= max_steps:
+        return folded
+    if not terminal_call_ids:
+        return folded[-max_steps:]
+
+    nav_indices = [
+        idx for idx, step in enumerate(folded) if step.call_id not in terminal_call_ids
+    ]
+    term_indices = [
+        idx for idx, step in enumerate(folded) if step.call_id in terminal_call_ids
+    ]
+    # Guarantee terminal evidence steps are never crowded out by late navigation bursts.
+    term_quota = min(len(term_indices), max(2, max_steps // 2))
+    nav_quota = max_steps - term_quota
+    chosen = set(term_indices[-term_quota:])
+    if nav_quota > 0 and nav_indices:
+        # Prefer early/opening navigation anchors plus most recent bridge step.
+        if len(nav_indices) <= nav_quota:
+            chosen.update(nav_indices)
+        elif nav_quota == 1:
+            chosen.add(nav_indices[0])
+        else:
+            chosen.update(nav_indices[: nav_quota - 1])
+            chosen.add(nav_indices[-1])
+    if len(chosen) < max_steps:
+        for idx in reversed(term_indices):
+            if idx not in chosen:
+                chosen.add(idx)
+                if len(chosen) == max_steps:
+                    break
+    return [folded[idx] for idx in sorted(chosen)]
+
+
+def compact_trajectory(trajectory: TurnTrajectory) -> list[ToolStepSummary]:
+    """Backward causal slicing from final citations over (evidence_id, path, symbol_id)."""
+    ok_dedup: list[ToolStepSummary] = []
+    seen_sigs = set()
+    for step in trajectory.steps:
+        if not step.ok:
+            continue
+        sig = (step.name, json_text(step.arguments))
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        ok_dedup.append(step)
+
+    if not ok_dedup:
+        return []
+
+    cited = set(trajectory.cited_evidence_ids)
+    terminal_indices = {
+        idx
+        for idx, step in enumerate(ok_dedup)
+        if cited and (set(step.evidence_ids) & cited)
+    }
+    terminal_call_ids = {ok_dedup[idx].call_id for idx in terminal_indices}
+
+    if not terminal_indices:
+        # Unanswerable / citation-less fallback: keep informative non-empty steps.
+        kept = [
+            step
+            for step in ok_dedup
+            if step.hit_count is None or step.hit_count > 0 or step.name != "read_lines"
+        ]
+        folded = _fold_consecutive_steps(kept or ok_dedup)
+        return folded[-6:]
+
+    needed_paths: set[str] = {
+        str(item["path"])
+        for item in trajectory.cited_snippets
+        if isinstance(item, dict) and item.get("path")
+    }
+    needed_symbols: set[str] = set()
+    selected_indices: set[int] = set()
+
+    for idx in range(len(ok_dedup) - 1, -1, -1):
+        step = ok_dedup[idx]
+        if idx in terminal_indices:
+            selected_indices.add(idx)
+            needed_paths.update(_step_input_paths(step))
+            needed_paths.update(step.output_paths)
+            needed_symbols.update(_step_input_symbols(step))
+            continue
+
+        if step.name == "read_lines":
+            # Drop uncited read_lines calls.
+            continue
+
+        has_anchors = bool(step.output_paths or step.output_symbol_ids)
+        if has_anchors:
+            path_hit = bool(needed_paths and (set(step.output_paths) & needed_paths))
+            sym_hit = bool(needed_symbols and (set(step.output_symbol_ids) & needed_symbols))
+            if not (path_hit or sym_hit):
+                continue
+        else:
+            # Backward compatibility when step has no recorded output anchors.
+            if step.hit_count is not None and step.hit_count <= 0:
+                continue
+
+        selected_indices.add(idx)
+        needed_symbols.update(_step_input_symbols(step))
+        needed_paths.update(_step_input_paths(step))
+
+    ordered = [ok_dedup[idx] for idx in sorted(selected_indices)]
+    folded = _fold_consecutive_steps(ordered, terminal_call_ids=terminal_call_ids)
+    return _cap_compacted_steps(folded, terminal_call_ids=terminal_call_ids, max_steps=6)
+
+
+def resolve_target_scopes(
+    trajectory: TurnTrajectory, scope: MemoryScope
+) -> list[EntryScope]:
+    if scope == "global":
+        return ["global"]
+    if scope == "repo":
+        return ["repo"]
+    # D-09: layered defaults to global; also writes repo if trajectory spans repo-specific structure.
+    targets: list[EntryScope] = ["global"]
+    if trajectory.repo_key and trajectory.repo_key != "unknown" and has_repo_specific_structure(trajectory):
+        targets.append("repo")
+    return targets
+
+
+class MemoryBuilder:
+    def __init__(self, store: MemoryStore, *, embedder=None, llm: MemoryLLM | None = None):
+        self.store = store
+        self.embedder = embedder
+        self.llm = llm
+        self.retriever = MemoryRetriever(store, embedder=embedder)
+
+    def distill(
+        self,
+        trajectory: TurnTrajectory,
+        *,
+        entry_scope: EntryScope,
+        task_type_override: TaskType | None = None,
+    ) -> MemoryEntry:
+        compacted = compact_trajectory(trajectory)
+        task_type = task_type_override or trajectory.task_type or infer_task_type(trajectory.question)
+        if self.llm is not None:
+            entry = self._distill_with_llm(
+                trajectory, compacted, entry_scope=entry_scope, task_type=task_type
+            )
+            if entry is not None:
+                return desensitize_entry(entry, source_repo_key=trajectory.repo_key)
+        return desensitize_entry(
+            self._distill_deterministic(
+                trajectory, compacted, entry_scope=entry_scope, task_type=task_type
+            ),
+            source_repo_key=trajectory.repo_key,
+        )
+
+    def _distill_with_llm(
+        self,
+        trajectory: TurnTrajectory,
+        compacted: list[ToolStepSummary],
+        *,
+        entry_scope: EntryScope,
+        task_type: TaskType,
+    ) -> MemoryEntry | None:
+        payload = {
+            "target_scope": entry_scope,
+            "task_type_hint": task_type,
+            "question": trajectory.question,
+            "answer_status": trajectory.answer_status,
+            "compacted_steps": [
+                {
+                    "step": idx,
+                    "tool": step.name,
+                    "args": desensitize_arguments(
+                        step.name, step.arguments, scope=entry_scope
+                    ),
+                    "contributed_citation": bool(
+                        set(step.evidence_ids) & set(trajectory.cited_evidence_ids)
+                    ),
+                }
+                for idx, step in enumerate(compacted, start=1)
+            ],
+            "tool_calls_total": trajectory.tool_calls,
+        }
+        try:
+            raw = self.llm.complete_json(
+                BUILD_SYSTEM,
+                json.dumps(payload, ensure_ascii=False),
+                max_tokens=768,
+            )
+        except Exception:
+            return None
+
+        resolved_type = raw.get("task_type", task_type)
+        if resolved_type not in {
+            "location", "flow", "exception", "cross_layer", "unanswerable", "general"
+        }:
+            resolved_type = task_type
+        title = str(raw.get("title", "")).strip() or TASK_FACT_LABELS[resolved_type]
+        key_facts = [
+            str(item).strip()
+            for item in (raw.get("key_facts") or [])
+            if str(item).strip()
+        ][:6]
+        script = [
+            str(item).strip()
+            for item in (raw.get("script") or [])
+            if str(item).strip()
+        ][:6]
+        exemplar: list[TrajectoryStep] = []
+        for idx, item in enumerate(raw.get("trajectory_exemplar") or [], start=1):
+            if not isinstance(item, dict) or not item.get("tool"):
+                continue
+            tool_name = str(item["tool"])
+            if tool_name not in TOOL_GOAL_DEFAULTS:
+                continue
+            exemplar.append(
+                TrajectoryStep(
+                    step=idx,
+                    tool=tool_name,
+                    args_template=item.get("args_template")
+                    if isinstance(item.get("args_template"), dict)
+                    else {},
+                    goal=str(item.get("goal", "")).strip() or TOOL_GOAL_DEFAULTS[tool_name],
+                )
+            )
+        if not script:
+            return None
+        if not exemplar:
+            exemplar = _deterministic_exemplar(compacted, entry_scope)
+        if not key_facts:
+            key_facts = extract_heuristic_factors(
+                trajectory.question,
+                resolved_type,
+                exclude_repo_key=trajectory.repo_key if entry_scope == "global" else None,
+            )
+        return MemoryEntry(
+            memory_id=f"mem_{uuid4().hex[:12]}",
+            scope=entry_scope,
+            repo_key=None if entry_scope == "global" else trajectory.repo_key,
+            task_type=resolved_type,
+            title=title,
+            key_facts=key_facts,
+            script=script,
+            trajectory_exemplar=exemplar[:5],
+            anti_patterns=[],
+            source_model=self.llm.model_id,
+        )
+
+    def _distill_deterministic(
+        self,
+        trajectory: TurnTrajectory,
+        compacted: list[ToolStepSummary],
+        *,
+        entry_scope: EntryScope,
+        task_type: TaskType,
+    ) -> MemoryEntry:
+        exemplar = _deterministic_exemplar(compacted, entry_scope)
+        tools_seq = " -> ".join(step.tool for step in exemplar) or "explore_behavior -> read_lines"
+        factors = extract_heuristic_factors(
+            trajectory.question,
+            task_type,
+            exclude_repo_key=trajectory.repo_key if entry_scope == "global" else None,
+        )
+        if tools_seq not in factors:
+            factors.append(tools_seq)
+        script = [
+            f"面对「{TASK_FACT_LABELS[task_type]}」类问题，优先按 {tools_seq} 顺序渐进查证。"
+        ]
+        for step in exemplar:
+            script.append(f"调用 {step.tool}：{step.goal}。")
+        if task_type == "unanswerable":
+            script.append("确认多路检索均无匹配定义或文本后，如实返回 insufficient_evidence 并说明已核查范围。")
+        else:
+            script.append("核对关键分支与异常路径原文后及时收敛作答，每段仅引用本轮已读证据 ID。")
+        return MemoryEntry(
+            memory_id=f"mem_{uuid4().hex[:12]}",
+            scope=entry_scope,
+            repo_key=None if entry_scope == "global" else trajectory.repo_key,
+            task_type=task_type,
+            title=f"{TASK_FACT_LABELS[task_type]}（{tools_seq}）",
+            key_facts=factors[:6],
+            script=script[:6],
+            trajectory_exemplar=exemplar[:5],
+            anti_patterns=[],
+            source_model=trajectory.model_id or "deterministic",
+        )
+
+    def upsert(
+        self,
+        candidate: MemoryEntry,
+        *,
+        config: MemoryConfig,
+        turn_id: str | None = None,
+        dry_run: bool = False,
+    ) -> dict:
+        candidate = desensitize_entry(candidate)
+        existing_entries = self.store.list_entries(
+            scope=candidate.scope,
+            repo_key=candidate.repo_key,
+            status="active",
+        )
+        duplicate, sim = self._find_duplicate(candidate, existing_entries)
+        if duplicate is not None and sim >= config.dedup_threshold:
+            merged = _merge_entries(duplicate, candidate, config.max_anti_patterns)
+            merged = desensitize_entry(merged)
+            if not dry_run:
+                vecs, eid = self._embed_facts(merged.key_facts)
+                self.store.save_entry(merged, fact_vectors=vecs, embedder_id=eid)
+                self.store.record_revision(
+                    memory_id=merged.memory_id,
+                    version=merged.version,
+                    action="merge",
+                    turn_id=turn_id,
+                    reason=f"semantic_dedup_merge(sim={sim:.3f})",
+                    before=duplicate.model_dump(mode="json"),
+                    after=merged.model_dump(mode="json"),
+                )
+            return {
+                "action": "merge",
+                "memory_id": merged.memory_id,
+                "scope": merged.scope,
+                "version": merged.version,
+                "similarity": round(sim, 4),
+                "dry_run": dry_run,
+                "entry": merged.model_dump(mode="json") if dry_run else None,
+            }
+
+        if not dry_run:
+            vecs, eid = self._embed_facts(candidate.key_facts)
+            self.store.save_entry(candidate, fact_vectors=vecs, embedder_id=eid)
+            self.store.record_revision(
+                memory_id=candidate.memory_id,
+                version=candidate.version,
+                action="add",
+                turn_id=turn_id,
+                reason="build_proceduralization",
+                before=None,
+                after=candidate.model_dump(mode="json"),
+            )
+        return {
+            "action": "add",
+            "memory_id": candidate.memory_id,
+            "scope": candidate.scope,
+            "version": candidate.version,
+            "similarity": round(sim, 4),
+            "dry_run": dry_run,
+            "entry": candidate.model_dump(mode="json") if dry_run else None,
+        }
+
+    def build_and_upsert(
+        self,
+        trajectory: TurnTrajectory,
+        *,
+        config: MemoryConfig,
+        task_type_override: TaskType | None = None,
+        dry_run: bool = False,
+    ) -> list[dict]:
+        outcomes = []
+        for entry_scope in resolve_target_scopes(trajectory, config.scope):
+            entry = self.distill(
+                trajectory,
+                entry_scope=entry_scope,
+                task_type_override=task_type_override,
+            )
+            outcomes.append(
+                self.upsert(
+                    entry,
+                    config=config,
+                    turn_id=trajectory.turn_id,
+                    dry_run=dry_run,
+                )
+            )
+        return outcomes
+
+    def _embed_facts(self, facts: list[str]) -> tuple[list[bytes] | None, str | None]:
+        if self.embedder is None or not facts:
+            return None, None
+        try:
+            embedder_id = getattr(self.embedder, "identity", type(self.embedder).__name__)
+            return self.embedder.embed(facts, query=False), embedder_id
+        except Exception:
+            return None, None
+
+    def _find_duplicate(
+        self, candidate: MemoryEntry, existing: list[MemoryEntry]
+    ) -> tuple[MemoryEntry | None, float]:
+        if not existing:
+            return None, 0.0
+        if self.embedder is not None:
+            try:
+                cand_vecs = self.embedder.embed(candidate.key_facts, query=True)
+                existing_vecs = self.retriever.ensure_entry_vectors(existing)
+                best_entry, best_sim = None, 0.0
+                for entry in existing:
+                    vecs = existing_vecs.get(entry.memory_id)
+                    if not vecs:
+                        continue
+                    sim = avefact_similarity(cand_vecs, vecs)
+                    if sim > best_sim:
+                        best_entry, best_sim = entry, sim
+                if best_entry is not None:
+                    return best_entry, best_sim
+            except Exception:
+                pass
+        # Lexical fallback for dedup when no vector model is available.
+        cand_set = {f.lower() for f in candidate.key_facts}
+        cand_tools = [s.tool for s in candidate.trajectory_exemplar]
+        best_entry, best_sim = None, 0.0
+        for entry in existing:
+            e_set = {f.lower() for f in entry.key_facts}
+            union = cand_set | e_set
+            jaccard = len(cand_set & e_set) / len(union) if union else 0.0
+            e_tools = [s.tool for s in entry.trajectory_exemplar]
+            tool_match = 1.0 if cand_tools and cand_tools == e_tools else 0.0
+            sim = 0.65 * jaccard + 0.35 * tool_match
+            if entry.task_type == candidate.task_type:
+                sim = min(1.0, sim + 0.05)
+            if sim > best_sim:
+                best_entry, best_sim = entry, sim
+        return best_entry, best_sim
+
+
+def _deterministic_exemplar(
+    compacted: list[ToolStepSummary], scope: EntryScope
+) -> list[TrajectoryStep]:
+    steps = []
+    for idx, step in enumerate(compacted[:5], start=1):
+        steps.append(
+            TrajectoryStep(
+                step=idx,
+                tool=step.name,
+                args_template=desensitize_arguments(
+                    step.name, step.arguments, scope=scope
+                ),
+                goal=TOOL_GOAL_DEFAULTS.get(step.name, "执行代码调查步骤"),
+            )
+        )
+    return steps
+
+
+def _merge_entries(
+    existing: MemoryEntry, incoming: MemoryEntry, max_anti_patterns: int
+) -> MemoryEntry:
+    merged_facts = list(dict.fromkeys([*existing.key_facts, *incoming.key_facts]))[:8]
+    merged_script = list(dict.fromkeys([*existing.script, *incoming.script]))[:6]
+    merged_anti = list(dict.fromkeys([*existing.anti_patterns, *incoming.anti_patterns]))[
+        :max_anti_patterns
+    ]
+    exemplar = existing.trajectory_exemplar or incoming.trajectory_exemplar
+    return existing.model_copy(
+        update={
+            "key_facts": merged_facts,
+            "script": merged_script,
+            "trajectory_exemplar": exemplar,
+            "anti_patterns": merged_anti,
+            "source_model": incoming.source_model or existing.source_model,
+            "version": existing.version + 1,
+            "updated_at": utc_now(),
+        }
+    )

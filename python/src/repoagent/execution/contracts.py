@@ -447,6 +447,9 @@ class ModelRequest(StrictModel):
     runtime_memory: dict | None = None
     runtime_summary_input: dict | None = None
     session_messages: list[dict] = Field(default_factory=list)
+    procedural_memory: list[dict] = Field(
+        default_factory=list, exclude_if=lambda v: not v
+    )
 
 
 # 统一内部响应：规划、最终回答、单工具或批工具，kind决定唯一载荷。
@@ -654,6 +657,8 @@ class Result(StrictModel):
     conversation_context: dict | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    engine: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    memory: dict | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def consistent_status(self):

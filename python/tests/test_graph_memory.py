@@ -1,0 +1,932 @@
+"""Offline tests for graph_v3 procedural memory (MemP)."""
+
+import json
+import math
+import struct
+from contextlib import closing
+
+import pytest
+from model_fixtures import model_config, response
+from openai.types.chat import ChatCompletion
+from test_graph_answer import answer, read, reply, tool
+from test_graph_v3 import PYTHON, commit
+
+from repoagent.execution.contracts import ModelRequest, Query, Workspace
+from repoagent.execution.model_session import ModelSession
+from repoagent.execution.usage_store import UsageStore
+from repoagent.graph_v3.answer import GraphAnswers
+from repoagent.graph_v3.cli import main
+from repoagent.graph_v3.index import build
+from repoagent.graph_v3.memory import (
+    MemoryBuilder,
+    MemoryConfig,
+    MemoryEntry,
+    MemoryRetriever,
+    MemoryStore,
+    MemoryUpdater,
+    ProceduralMemoryService,
+    ScriptedMemoryLLM,
+    ToolStepSummary,
+    TrajectoryStep,
+    TurnTrajectory,
+    avefact_similarity,
+    compact_trajectory,
+    desensitize_entry,
+)
+from repoagent.graph_v3.session import InvestigationSession
+from repoagent.graph_v3.source import git, prepare
+from repoagent.graph_v3.tools import Investigation
+from repoagent.models.chat_completions import ChatCompletionsAdapter
+from repoagent.models.mock import ScriptedModel
+
+
+class FakeEmbedder:
+    """Deterministic normalized 4D embedder matching LocalE5's interface."""
+
+    dimension = 4
+    identity = "fake-e5-4d-v1"
+
+    def embed(self, texts, *, query=False):
+        out = []
+        for text in texts:
+            low = text.lower()
+            vec = [
+                1.0 if any(k in low for k in ("异常", "错误", "error", "exception", "库存")) else 0.05,
+                1.0 if any(k in low for k in ("流程", "调用", "flow", "trace", "submit")) else 0.05,
+                1.0 if any(k in low for k in ("定义", "定位", "where", "location", "auth")) else 0.05,
+                1.0 if any(k in low for k in ("跨层", "字段", "contract", "frontend")) else 0.05,
+            ]
+            norm = math.sqrt(sum(v * v for v in vec))
+            out.append(struct.pack("<4f", *(v / norm for v in vec)))
+        return out
+
+
+@pytest.fixture
+def prepared_graph(tmp_path):
+    repo, root = tmp_path / "repo", tmp_path / "graph"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    extra = {
+        "api/handler.py": "from service.order import submit\n\ndef handle(req):\n    return submit(req)\n",
+        "service/order.py": "def submit(req):\n    if not req:\n        raise ValueError('empty')\n    return {'ok': True}\n",
+    }
+    version = commit(repo, PYTHON | extra)
+    snapshot = prepare(root, repo, version)
+    build(root, snapshot)
+    return root, snapshot, version
+
+
+def test_desensitization_global_vs_repo():
+    sha = "a" * 64
+    raw_global = MemoryEntry(
+        memory_id="mem_g1",
+        scope="global",
+        repo_key="myrepo",
+        task_type="exception",
+        title="检查 checkout.py:12-20 中 '库存不足' 的 E1 异常",
+        key_facts=[f"追踪 {sha} 与 auth.py:5"],
+        script=[f"读取 src/checkout.py:10-20，避免引用 E2 和 {sha}"],
+        trajectory_exemplar=[
+            TrajectoryStep(
+                step=1,
+                tool="query_relations",
+                args_template={"symbol_id": sha, "direction": "out", "kinds": ["CALLS"]},
+                goal="沿 checkout.py 追调用",
+            ),
+            TrajectoryStep(
+                step=2,
+                tool="read_lines",
+                args_template={"ranges": [{"path": "src/checkout.py", "start_line": 10, "end_line": 20}]},
+                goal="核对 E1 原文",
+            ),
+        ],
+        anti_patterns=[f"不要写死 E3 或 {sha}"],
+    )
+    cleaned_g = desensitize_entry(raw_global)
+    assert cleaned_g.repo_key is None
+    assert sha not in cleaned_g.model_dump_json()
+    assert "checkout.py" not in cleaned_g.model_dump_json()
+    assert "E1" not in cleaned_g.model_dump_json()
+    assert "E2" not in cleaned_g.model_dump_json()
+    assert "<symbol_id>" in cleaned_g.trajectory_exemplar[0].args_template["symbol_id"]
+    assert cleaned_g.trajectory_exemplar[0].args_template["kinds"] == ["CALLS"]
+    assert cleaned_g.trajectory_exemplar[1].args_template["ranges"][0]["path"] == "<source_file>"
+
+    raw_repo = raw_global.model_copy(update={"memory_id": "mem_r1", "scope": "repo", "repo_key": "demo/repo"})
+    cleaned_r = desensitize_entry(raw_repo)
+    assert cleaned_r.repo_key == "demo/repo"
+    assert sha not in cleaned_r.model_dump_json()
+    assert "E1" not in cleaned_r.model_dump_json()
+    assert cleaned_r.trajectory_exemplar[1].args_template["ranges"][0]["path"] == "src/<module_file>"
+
+
+def test_avefact_hybrid_retrieval_bm25_fallback_and_modes(tmp_path):
+    store = MemoryStore(tmp_path / "mem.sqlite3")
+    embedder = FakeEmbedder()
+    try:
+        entries = [
+            MemoryEntry(
+                memory_id="mem_exc_global",
+                scope="global",
+                task_type="exception",
+                title="排查异常处理与错误返回路径",
+                key_facts=["核对异常处理错误路径与边界条件", "库存校验失败异常"],
+                script=["先 find_text 找错误文案", "再 read_lines 核对 raise/catch 分支"],
+                trajectory_exemplar=[
+                    TrajectoryStep(step=1, tool="find_text", args_template={"text": "<literal>"}, goal="找异常"),
+                ],
+                anti_patterns=["不要漏查兜底分支"],
+            ),
+            MemoryEntry(
+                memory_id="mem_exc_repo",
+                scope="repo",
+                repo_key="demo",
+                task_type="exception",
+                title="仓库专属异常排查路径",
+                key_facts=["核对异常处理错误路径与边界条件", "库存校验失败异常"],
+                script=["先查 service 目录异常处理"],
+                trajectory_exemplar=[
+                    TrajectoryStep(step=1, tool="read_lines", args_template={"ranges": []}, goal="读异常"),
+                ],
+            ),
+            MemoryEntry(
+                memory_id="mem_loc_global",
+                scope="global",
+                task_type="location",
+                title="快速定位符号定义位置",
+                key_facts=["定位符号定义与源码位置", "auth 函数定义"],
+                script=["调用 find_definitions 定位定义后 read_lines 核对"],
+            ),
+        ]
+        for entry in entries:
+            store.save_entry(entry)
+
+        # Verify AveFact math directly.
+        q_vecs = embedder.embed(["异常处理错误路径"], query=True)
+        e_exc = embedder.embed(["核对异常处理错误路径与边界条件"], query=False)
+        e_loc = embedder.embed(["定位符号定义与源码位置"], query=False)
+        assert avefact_similarity(q_vecs, e_exc) > avefact_similarity(q_vecs, e_loc)
+
+        # Hybrid retrieval with FakeEmbedder in layered scope.
+        retriever = MemoryRetriever(store, embedder=embedder)
+        recalled, meta = retriever.retrieve(
+            "库存校验失败时异常在哪里抛出？",
+            repo_key="demo",
+            config=MemoryConfig(mode="proceduralization", scope="layered", top_k=2),
+        )
+        assert meta["backend"] == "avefact_bm25_hybrid"
+        assert len(recalled) == 2
+        assert recalled[0].entry.memory_id == "mem_exc_repo"
+        assert recalled[1].entry.memory_id == "mem_exc_global"
+        assert recalled[0].avefact_score is not None
+
+        # Graceful BM25 fallback when embedder is None.
+        bm25_retriever = MemoryRetriever(store, embedder=None)
+        recalled_fb, meta_fb = bm25_retriever.retrieve(
+            "库存校验失败异常在哪里处理？",
+            repo_key="demo",
+            config=MemoryConfig(mode="script", scope="global", top_k=1),
+        )
+        assert meta_fb["backend"] == "bm25_only"
+        assert len(recalled_fb) == 1
+        assert recalled_fb[0].entry.memory_id == "mem_exc_global"
+
+        # Verify prompt formatting across modes and byte cap.
+        from repoagent.graph_v3.memory.retrieve import pack_prompt_entries
+
+        script_entries, _ = pack_prompt_entries(recalled, mode="script", max_prompt_bytes=4096)
+        assert "script" in script_entries[0] and "trajectory_exemplar" not in script_entries[0]
+
+        traj_entries, _ = pack_prompt_entries(recalled, mode="trajectory", max_prompt_bytes=4096)
+        assert "trajectory_exemplar" in traj_entries[0] and "script" not in traj_entries[0]
+
+        proc_entries, size = pack_prompt_entries(recalled, mode="proceduralization", max_prompt_bytes=4096)
+        assert "script" in proc_entries[0] and "trajectory_exemplar" in proc_entries[0]
+        assert size > 0
+
+        tight_entries, tight_size = pack_prompt_entries(recalled, mode="proceduralization", max_prompt_bytes=300)
+        assert len(tight_entries) <= 1 and tight_size <= 300
+    finally:
+        store.close()
+
+
+def test_prompt_injection_preserves_kv_cache_and_zero_regression_when_off(prepared_graph, monkeypatch):
+    root, snapshot, _ = prepared_graph
+    # Confirm ModelRequest omits procedural_memory when empty.
+    empty_req = ModelRequest(
+        stage="act",
+        instruction="test",
+        query=Query(
+            workspace=Workspace.bind({"source": type("S", (), {"commit": "a" * 40, "source_kind": "local_snapshot", "snapshot_id": snapshot})()}),
+            question="hi",
+        ),
+    )
+    assert "procedural_memory" not in empty_req.model_dump()
+
+    wires = []
+
+    class InlineTransport:
+        def run(self, coroutine):
+            try:
+                coroutine.send(None)
+            except StopIteration as done:
+                return done.value
+            finally:
+                coroutine.close()
+            raise AssertionError("Stub must complete synchronously")
+
+        def close(self):
+            pass
+
+    def begin(adapter):
+        adapter._transport = InlineTransport()
+
+    async def send(adapter, payload, timeout, cancelled, on_delta=None):
+        wires.append(payload)
+        if len(wires) <= 2:
+            provider = response(
+                calls=[{
+                    "id": f"r-{len(wires)}",
+                    "type": "function",
+                    "function": {
+                        "name": "read_lines",
+                        "arguments": json.dumps({"ranges": [{"path": "auth.py", "start_line": 2, "end_line": 2}]}),
+                    },
+                }],
+                finish="tool_calls",
+            )
+        else:
+            provider = response(json.dumps(reply("E1")))
+        completion = provider.json()
+        completion["id"] = f"mem-wire-{len(wires)}"
+        return ChatCompletion.model_validate(completion)
+
+    monkeypatch.setattr(ChatCompletionsAdapter, "begin_transport", begin)
+    monkeypatch.setattr(ChatCompletionsAdapter, "_send", send)
+
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "kv-cache")) as session,
+        ProceduralMemoryService.for_data_root(
+            root,
+            config=MemoryConfig(mode="proceduralization", scope="global", top_k=2, update="off"),
+            embedder=FakeEmbedder(),
+        ) as mem,
+    ):
+        mem.store.save_entry(
+            MemoryEntry(
+                memory_id="mem_cached",
+                scope="global",
+                task_type="exception",
+                title="核对异常分支与错误返回",
+                key_facts=["核对异常处理错误路径与边界条件", "error"],
+                script=["调用 read_lines 核对关键异常分支后作答"],
+            )
+        )
+        model = ModelSession(
+            ChatCompletionsAdapter(model_config(), api_key="offline-key"),
+            UsageStore(root / "usage-mem.sqlite3"),
+        )
+        result = GraphAnswers(session, memory=mem).ask("What happens on error?", model)
+        assert result["execution_status"] == "SUCCEEDED"
+        assert len(result["memory"]["recalled"]) == 1
+
+    assert len(wires) == 3
+    query_frame = json.loads(wires[0]["messages"][1]["content"])
+    assert "procedural_memory_guidance_not_source_evidence" in query_frame
+    assert "usage_note" in query_frame["procedural_memory_guidance_not_source_evidence"]
+    # Prefix cache invariant across all rounds in the turn!
+    for before, after in zip(wires, wires[1:]):
+        assert after["messages"][: len(before["messages"])] == before["messages"]
+
+
+def test_build_compaction_layered_write_and_dedup(tmp_path):
+    store = MemoryStore(tmp_path / "build.sqlite3")
+    embedder = FakeEmbedder()
+    try:
+        builder = MemoryBuilder(store, embedder=embedder)
+        traj = TurnTrajectory(
+            session_id="s1",
+            turn_id="t1",
+            repo_key="demo",
+            snapshot_id="snap1",
+            commit="b" * 40,
+            question="请求从 api 到 service 的调用流程是什么？",
+            model_id="strong-model",
+            steps=[
+                ToolStepSummary(call_id="c1", name="find_text", arguments={"text": "nope"}, ok=False, error_code="not_found"),
+                ToolStepSummary(call_id="c2", name="explore_behavior", arguments={"question": "submit", "path": "api"}, ok=True, hit_count=2, evidence_ids=["E1"]),
+                ToolStepSummary(call_id="c3", name="explore_behavior", arguments={"question": "submit", "path": "api"}, ok=True, hit_count=2, evidence_ids=["E1"]),
+                ToolStepSummary(call_id="c4", name="read_lines", arguments={"ranges": [{"path": "service/order.py", "start_line": 1, "end_line": 4}]}, ok=True, hit_count=1, evidence_ids=["E2"]),
+            ],
+            execution_status="SUCCEEDED",
+            answer_status="answered",
+            citation_validation="complete",
+            cited_evidence_ids=["E1", "E2"],
+            cited_snippets=[{"path": "api/handler.py"}, {"path": "service/order.py"}],
+            tool_calls=4,
+            task_type="flow",
+        )
+        compacted = compact_trajectory(traj)
+        assert [step.call_id for step in compacted] == ["c2", "c4"]
+
+        # D-09 layered write: multi-directory trajectory writes both global and repo!
+        cfg = MemoryConfig(mode="proceduralization", scope="layered", update="validation")
+        first = builder.build_and_upsert(traj, config=cfg)
+        assert {item["scope"] for item in first} == {"global", "repo"}
+        assert all(item["action"] == "add" for item in first)
+
+        # Dedup merge on near-identical second trajectory.
+        second = builder.build_and_upsert(traj.model_copy(update={"turn_id": "t2"}), config=cfg)
+        assert all(item["action"] == "merge" for item in second)
+        assert all(item["version"] == 2 for item in second)
+        revs = store.get_revisions(first[0]["memory_id"])
+        assert [r["action"] for r in revs] == ["add", "merge"]
+    finally:
+        store.close()
+
+
+def test_validation_judge_credit_assignment_and_pruning(tmp_path):
+    store = MemoryStore(tmp_path / "update.sqlite3")
+    embedder = FakeEmbedder()
+    try:
+        # 1. D-11: deterministic mode skips insufficient_evidence.
+        updater_det = MemoryUpdater(store, embedder=embedder)
+        unans_traj = TurnTrajectory(
+            session_id="s1",
+            turn_id="t_unans_1",
+            repo_key="demo",
+            snapshot_id="snap1",
+            commit="c" * 40,
+            question="是否支持 GraphQL 订阅？",
+            model_id="m1",
+            execution_status="SUCCEEDED",
+            answer_status="insufficient_evidence",
+            citation_validation="none",
+            tool_calls=2,
+            task_type="unanswerable",
+        )
+        out_det = updater_det.process_trajectory(
+            unans_traj,
+            config=MemoryConfig(mode="proceduralization", scope="global", update="validation"),
+        )
+        assert out_det["grade"] == "FAIL"
+        assert store.list_entries() == []
+
+        # 2. D-11 with judge confirming genuine unanswerable -> builds unanswerable memory.
+        judge_llm = ScriptedMemoryLLM(
+            [
+                {
+                    "completeness": 5,
+                    "groundedness": 5,
+                    "efficiency": 5,
+                    "verdict": "pass",
+                    "critique": "已充分检索确认无实现",
+                    "confirmed_unanswerable": True,
+                },
+                {
+                    "title": "确认仓库无对应实现并规范说明缺口",
+                    "task_type": "unanswerable",
+                    "key_facts": ["确认无实现", "规范拒答"],
+                    "script": ["多路检索确认无定义或关键词命中", "返回 insufficient_evidence 并列出检索范围"],
+                    "trajectory_exemplar": [
+                        {"step": 1, "tool": "find_text", "args_template": {"text": "<keyword>"}, "goal": "确认文本不存在"}
+                    ],
+                },
+            ],
+            model_id="strong-teacher",
+        )
+        updater_judge = MemoryUpdater(store, embedder=embedder, llm=judge_llm)
+        out_unans = updater_judge.process_trajectory(
+            unans_traj.model_copy(update={"turn_id": "t_unans_2"}),
+            config=MemoryConfig(
+                mode="proceduralization", scope="global", update="validation", use_judge=True
+            ),
+        )
+        assert out_unans["grade"] == "PASS_HIGH_QUALITY"
+        assert out_unans["actions"][0]["action"] == "add"
+        built_entry = store.get_entry(out_unans["actions"][0]["memory_id"])
+        assert built_entry is not None and built_entry.task_type == "unanswerable"
+        assert built_entry.source_model == "strong-teacher"
+
+        # 3. D-10 credit-assigned Adjustment: 2 recalled memories, only mem_b blamed!
+        mem_a = store.save_entry(
+            MemoryEntry(
+                memory_id="mem_innocent",
+                scope="global",
+                task_type="flow",
+                title="无辜参考记忆",
+                key_facts=["流程追踪"],
+                script=["保持原有步骤"],
+            )
+        )
+        mem_b = store.save_entry(
+            MemoryEntry(
+                memory_id="mem_culprit",
+                scope="global",
+                task_type="flow",
+                title="容易漏引用的流程记忆",
+                key_facts=["流程追踪"],
+                script=["快速跳过读源码直接总结"],
+            )
+        )
+        adjust_llm = ScriptedMemoryLLM(
+            [
+                {
+                    "revisions": [
+                        {
+                            "memory_id": "mem_culprit",
+                            "reason": "引导过早跳过 read_lines 导致引用缺失",
+                            "script": ["先 explore_behavior 找入口", "务必 read_lines 核对原文后再交卷"],
+                            "add_anti_pattern": "未通过 read_lines 取得证据 ID 前禁止提交结论段落",
+                        }
+                    ]
+                }
+            ],
+            model_id="strong-reflector",
+        )
+        updater_adj = MemoryUpdater(store, embedder=embedder, llm=adjust_llm)
+        friction_traj = TurnTrajectory(
+            session_id="s2",
+            turn_id="t_fric",
+            repo_key="demo",
+            snapshot_id="snap1",
+            commit="c" * 40,
+            question="追踪下单流程",
+            model_id="weak-student",
+            recalled_memories=[
+                {"memory_id": mem_a.memory_id, "score": 0.85, "version": 1, "scope": "global"},
+                {"memory_id": mem_b.memory_id, "score": 0.78, "version": 1, "scope": "global"},
+            ],
+            execution_status="SUCCEEDED",
+            answer_status="answered",
+            citation_validation="complete",
+            repair_rounds=1,
+            initial_issues={"P1": "unknown_evidence_id"},
+            tool_calls=3,
+            task_type="flow",
+        )
+        adj_out = updater_adj.process_trajectory(
+            friction_traj,
+            config=MemoryConfig(mode="proceduralization", scope="global", update="adjustment"),
+        )
+        assert adj_out["grade"] == "PASS_WITH_FRICTION"
+        assert [a["memory_id"] for a in adj_out["actions"]] == ["mem_culprit"]
+        assert store.get_entry("mem_innocent").version == 1
+        revised_b = store.get_entry("mem_culprit")
+        assert revised_b.version == 2
+        assert "read_lines" in revised_b.anti_patterns[0]
+        assert store.get_revisions("mem_culprit")[-1]["action"] == "adjust"
+
+        # 4. Automatic pruning after repeated failures.
+        prune_cfg = MemoryConfig(
+            mode="proceduralization",
+            scope="global",
+            update="stats",
+            prune_min_hits=3,
+            prune_max_fail_rate=0.6,
+        )
+        fail_traj = TurnTrajectory(
+            session_id="s2",
+            turn_id="t_fail_1",
+            repo_key="demo",
+            snapshot_id="snap1",
+            commit="c" * 40,
+            question="追踪流程",
+            model_id="weak-student",
+            recalled_memories=[{"memory_id": "mem_culprit", "score": 0.8, "version": 2, "scope": "global"}],
+            execution_status="FAILED",
+            error="request_timeout",
+            tool_calls=2,
+            task_type="flow",
+        )
+        updater_det.process_trajectory(fail_traj, config=prune_cfg)
+        final_prune = updater_det.process_trajectory(
+            fail_traj.model_copy(update={"turn_id": "t_fail_2"}), config=prune_cfg
+        )
+        assert "mem_culprit" in final_prune["pruned"]
+        assert store.get_entry("mem_culprit").status == "deprecated"
+    finally:
+        store.close()
+
+
+def test_end_to_end_ask_error_isolation_and_cross_model_transfer(prepared_graph):
+    root, snapshot, _ = prepared_graph
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "teacher")) as teacher_sess,
+    ):
+        # Default GraphAnswers without memory returns no 'memory' key.
+        plain = GraphAnswers(teacher_sess).ask(
+            "Where is auth defined?",
+            ScriptedModel([read("r0", "auth.py", 1, 3), answer("E1")]),
+        )
+        assert "memory" not in plain
+
+        # Online error isolation: broken MemoryLLM must NOT break ask() result!
+        broken_llm = ScriptedMemoryLLM([RuntimeError("simulated_llm_crash")])
+        with ProceduralMemoryService.for_data_root(
+            root,
+            db_path=root / "teacher-mem.sqlite3",
+            config=MemoryConfig(mode="proceduralization", scope="global", update="validation"),
+            embedder=FakeEmbedder(),
+            llm=broken_llm,
+        ) as teacher_mem:
+            # Make updater raise by forcing store failure inside finish_turn test.
+            res = GraphAnswers(teacher_sess, memory=teacher_mem).ask(
+                "库存不足异常在哪里抛出？",
+                ScriptedModel([
+                    tool("f1", "find_text", text="库存不足"),
+                    read("r1", "checkout.py", 5, 7),
+                    answer("E2", "在 checkout 中抛出库存不足异常。"),
+                ]),
+            )
+            assert res["execution_status"] == "SUCCEEDED"
+            assert res["memory"]["update"]["update_status"] == "processed"
+            # Even when LLM distillation raised, deterministic fallback built & saved cleanly!
+            entries = teacher_mem.list_entries(scope="global")
+            assert len(entries) == 1
+            exported = teacher_mem.store.export_entries(scope="global")
+            assert exported["count"] == 1
+
+    # Strong -> weak transfer via export/import into fresh student DB.
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "student")) as student_sess,
+        ProceduralMemoryService.for_data_root(
+            root,
+            db_path=root / "student-mem.sqlite3",
+            config=MemoryConfig(mode="proceduralization", scope="global", top_k=3, update="off"),
+            embedder=FakeEmbedder(),
+        ) as student_mem,
+    ):
+        imp = student_mem.store.import_entries(exported)
+        assert imp == {"imported": 1, "updated": 0, "skipped": 0}
+        student_model = ScriptedModel([read("r1", "checkout.py", 5, 7), answer("E3")])
+        student_res = GraphAnswers(student_sess, memory=student_mem).ask(
+            "库存不足异常如何处理？", student_model
+        )
+        assert student_res["execution_status"] == "SUCCEEDED", student_res
+        assert len(student_res["memory"]["recalled"]) == 1
+        assert student_model.requests[0].procedural_memory
+        assert student_res["memory"]["update"]["update_status"] == "pending"
+
+
+def test_cli_memory_train_resume_stats_and_management(prepared_graph, capsys, tmp_path):
+    root, snapshot, _ = prepared_graph
+    mem_db = tmp_path / "cli-mem.sqlite3"
+    export_path = tmp_path / "memp-v1.json"
+
+    # 1. Run baseline ask without memory flags, then backfill with `memory build`.
+    script_one = tmp_path / "one.json"
+    script_one.write_text(
+        json.dumps([tool("f1", "find_text", text="库存不足"), read("r1", "checkout.py", 5, 7), answer("E1")]),
+        encoding="utf-8",
+    )
+    assert main([
+        "--data", str(root), "ask", snapshot, "库存不足错误在哪抛出？",
+        "--session", "legacy-sess", "--script", str(script_one),
+    ]) == 0
+    ask_out = json.loads(capsys.readouterr().out)
+    assert "memory" not in ask_out
+
+    assert main([
+        "--data", str(root), "memory", "build", snapshot,
+        "--session", "legacy-sess", "--scope", "global",
+        "--memory-db", str(mem_db), "--dry-run",
+    ]) == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["dry_run"] is True and dry_out["processed_count"] == 1
+
+    assert main([
+        "--data", str(root), "memory", "build", snapshot,
+        "--session", "legacy-sess", "--scope", "global",
+        "--memory-db", str(mem_db),
+    ]) == 0
+    build_out = json.loads(capsys.readouterr().out)
+    assert build_out["processed_count"] == 1
+    assert build_out["results"][0]["actions"][0]["action"] == "add"
+    mem_id = build_out["results"][0]["actions"][0]["memory_id"]
+
+    # 2. List, inspect, retrieve, export, import.
+    assert main(["--data", str(root), "memory", "list", "--memory-db", str(mem_db)]) == 0
+    assert json.loads(capsys.readouterr().out)["count"] == 1
+
+    assert main(["--data", str(root), "memory", "inspect", mem_id, "--memory-db", str(mem_db)]) == 0
+    inspected = json.loads(capsys.readouterr().out)
+    assert inspected["entry"]["memory_id"] == mem_id and len(inspected["revisions"]) == 1
+
+    assert main([
+        "--data", str(root), "memory", "retrieve", "库存不足异常在哪里处理？",
+        "--memory-db", str(mem_db),
+    ]) == 0
+    retrieved = json.loads(capsys.readouterr().out)
+    assert len(retrieved["recalled"]) == 1
+
+    assert main([
+        "--data", str(root), "memory", "export", "--output", str(export_path),
+        "--memory-db", str(mem_db),
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["count"] == 1
+
+    # 3. `memory train` over JSONL questions + resume verification.
+    q_file = tmp_path / "train.jsonl"
+    q_file.write_text(
+        "\n".join([
+            json.dumps({"id": "t1", "question": "api 到 service 的调用流程是什么？", "task_type": "flow"}, ensure_ascii=False),
+            json.dumps({"id": "t2", "question": "auth 模块在哪里定义？", "task_type": "location"}, ensure_ascii=False),
+        ]),
+        encoding="utf-8",
+    )
+    train_script = tmp_path / "train_script.json"
+    train_script.write_text(
+        json.dumps([
+            [read("tr1", "api/handler.py", 1, 4), read("tr2", "service/order.py", 1, 4), answer("E2")],
+            [read("tr3", "auth.py", 1, 3), answer("E4")],
+        ]),
+        encoding="utf-8",
+    )
+    assert main([
+        "--data", str(root), "memory", "train", snapshot, str(q_file),
+        "--session", "train-sess", "--script", str(train_script),
+        "--memory-db", str(mem_db),
+    ]) == 0
+    train_out = json.loads(capsys.readouterr().out)
+    assert train_out["executed_count"] == 2 and train_out["skipped_count"] == 0
+
+    # Re-run with default resume -> both questions skipped!
+    assert main([
+        "--data", str(root), "memory", "train", snapshot, str(q_file),
+        "--session", "train-sess", "--script", str(train_script),
+        "--memory-db", str(mem_db),
+    ]) == 0
+    resumed_out = json.loads(capsys.readouterr().out)
+    assert resumed_out["executed_count"] == 0 and resumed_out["skipped_count"] == 2
+
+    # 4. `memory stats`, `prune`, `import`, `delete`.
+    assert main(["--data", str(root), "memory", "stats", "--memory-db", str(mem_db)]) == 0
+    stats_out = json.loads(capsys.readouterr().out)
+    assert stats_out["overall"]["turns"] >= 3
+    assert "proceduralization" in stats_out["by_mode"]
+
+    assert main(["--data", str(root), "memory", "prune", "--dry-run", "--memory-db", str(mem_db)]) == 0
+    assert json.loads(capsys.readouterr().out)["dry_run"] is True
+
+    mem_db2 = tmp_path / "cli-mem-2.sqlite3"
+    assert main(["--data", str(root), "memory", "import", str(export_path), "--memory-db", str(mem_db2)]) == 0
+    assert json.loads(capsys.readouterr().out)["imported"] == 1
+
+    assert main(["--data", str(root), "memory", "delete", mem_id, "--memory-db", str(mem_db2)]) == 0
+    assert json.loads(capsys.readouterr().out)["deleted"] is True
+
+
+def test_backward_causal_slicing_prunes_noisy_detours_and_preserves_chain():
+    sym_mgr = "1" * 64
+    sym_srv = "2" * 64
+    sym_noise = "9" * 64
+    traj = TurnTrajectory(
+        session_id="s-slice",
+        turn_id="t-slice",
+        repo_key="sanic",
+        snapshot_id="snap",
+        commit="a" * 40,
+        question="How does WorkerManager trigger AsyncioServer shutdown?",
+        model_id="m1",
+        steps=[
+            # Noisy detours that have hit_count > 0 but zero causal link to final answer!
+            ToolStepSummary(
+                call_id="n1",
+                name="list_files",
+                arguments={"path": "docs"},
+                ok=True,
+                output_paths=["docs/intro.md", "docs/faq.md"],
+                hit_count=2,
+            ),
+            ToolStepSummary(
+                call_id="n2",
+                name="find_text",
+                arguments={"text": "init"},
+                ok=True,
+                output_paths=["tests/test_app.py", "examples/simple.py"],
+                hit_count=20,
+            ),
+            ToolStepSummary(
+                call_id="n3",
+                name="find_definitions",
+                arguments={"name": "Unrelated"},
+                ok=True,
+                output_paths=["sanic/unrelated.py"],
+                output_symbol_ids=[sym_noise],
+                hit_count=1,
+            ),
+            ToolStepSummary(
+                call_id="n4",
+                name="read_lines",
+                arguments={"ranges": [{"path": "sanic/unrelated.py", "start_line": 1, "end_line": 10}]},
+                ok=True,
+                evidence_ids=["E1"],
+                output_paths=["sanic/unrelated.py"],
+                hit_count=1,
+            ),
+            # True causal chain: find_definitions(WorkerManager) -> query_relations(S1 -> S2) -> 2x read_lines(server.py)!
+            ToolStepSummary(
+                call_id="g1",
+                name="find_definitions",
+                arguments={"name": "WorkerManager"},
+                ok=True,
+                output_paths=["sanic/worker/manager.py"],
+                output_symbol_ids=[sym_mgr],
+                hit_count=1,
+            ),
+            ToolStepSummary(
+                call_id="g2",
+                name="query_relations",
+                arguments={"symbol_id": sym_mgr, "direction": "out", "kinds": ["CALLS"]},
+                ok=True,
+                output_paths=["sanic/server/asyncio.py"],
+                output_symbol_ids=[sym_mgr, sym_srv],
+                hit_count=1,
+            ),
+            ToolStepSummary(
+                call_id="g3",
+                name="read_lines",
+                arguments={"ranges": [{"path": "sanic/server/asyncio.py", "start_line": 1, "end_line": 40}]},
+                ok=True,
+                evidence_ids=["E2"],
+                output_paths=["sanic/server/asyncio.py"],
+                hit_count=1,
+            ),
+            ToolStepSummary(
+                call_id="g4",
+                name="read_lines",
+                arguments={"ranges": [{"path": "sanic/server/asyncio.py", "start_line": 41, "end_line": 80}]},
+                ok=True,
+                evidence_ids=["E3"],
+                output_paths=["sanic/server/asyncio.py"],
+                hit_count=1,
+            ),
+        ],
+        execution_status="SUCCEEDED",
+        answer_status="answered",
+        citation_validation="complete",
+        cited_evidence_ids=["E2", "E3"],
+        cited_snippets=[{"path": "sanic/server/asyncio.py"}],
+        tool_calls=8,
+        task_type="flow",
+    )
+    compacted = compact_trajectory(traj)
+    # All 4 noisy detours dropped, g1 -> g2 -> g3 preserved, consecutive same-file read g4 folded!
+    assert [step.call_id for step in compacted] == ["g1", "g2", "g3"]
+
+
+def test_prompt_and_tool_schema_upgrades_preserve_contracts():
+    from repoagent.graph_v3.answer import INSTRUCTION, MODEL_TOOL_DESCRIPTIONS
+    from repoagent.graph_v3.session import SCHEMAS
+    from repoagent.models.chat_payload import build_payload
+
+    assert "explore_behavior" in INSTRUCTION
+    assert "query_relations" in INSTRUCTION
+    assert "procedural_memory_guidance_not_source_evidence" in INSTRUCTION
+    assert "docs" in INSTRUCTION
+
+    key_params = {
+        "find_text": ("text", "path"),
+        "find_definitions": ("name", "path", "line"),
+        "query_relations": ("symbol_id", "target_id", "direction", "max_depth"),
+        "read_lines": ("ranges",),
+        "explore_behavior": ("question", "keywords", "symbol_ids", "path"),
+    }
+    for tool_name, (_, schema) in SCHEMAS.items():
+        desc = MODEL_TOOL_DESCRIPTIONS[tool_name]
+        assert set(desc) == {"functionality", "use_when"}
+        for prop_name in key_params.get(tool_name, ()):
+            assert schema["properties"][prop_name].get("description"), (
+                f"missing description for {tool_name}.{prop_name}"
+            )
+
+    assert "无需先获取 symbol_id" in MODEL_TOOL_DESCRIPTIONS["explore_behavior"]["use_when"]
+    assert "path+line" in MODEL_TOOL_DESCRIPTIONS["find_definitions"]["functionality"]
+    assert "target_id" in MODEL_TOOL_DESCRIPTIONS["query_relations"]["functionality"]
+    assert "8 段" in MODEL_TOOL_DESCRIPTIONS["read_lines"]["functionality"]
+
+    ws = Workspace.bind(
+        {"source": type("S", (), {"commit": "a" * 40, "source_kind": "local_snapshot", "snapshot_id": "snap1"})()}
+    )
+    req_with_mem = ModelRequest(
+        stage="act",
+        instruction=INSTRUCTION,
+        query=Query(workspace=ws, question="How does routing work?"),
+        cite_by_id=True,
+        procedural_memory=[{"memory_id": "m1", "script": ["先 explore_behavior"]}],
+    )
+    payload = build_payload(req_with_mem, model_config(), max_tokens=512)
+    user_body = json.loads(payload["messages"][1]["content"])
+    note = user_body["procedural_memory_guidance_not_source_evidence"]["usage_note"]
+    assert "1)" in note and "4)" in note and "anti_patterns" in note
+
+
+def test_real_trace_hygiene_run_length_folding_efficiency_gate_and_repo_stripping():
+    from repoagent.graph_v3.memory.desensitize import extract_heuristic_factors
+    from repoagent.graph_v3.memory.updater import grade_trajectory
+
+    # 1. Run-length collapsing + terminal read_lines preservation (sanic q018 pattern).
+    steps = [
+        ToolStepSummary(
+            call_id="r1",
+            name="read_lines",
+            arguments={"ranges": [{"path": "sanic/http/http1.py", "start_line": 1, "end_line": 40}]},
+            ok=True,
+            evidence_ids=["E1"],
+            output_paths=["sanic/http/http1.py"],
+            hit_count=1,
+        ),
+        *[
+            ToolStepSummary(
+                call_id=f"f{i}",
+                name="find_text",
+                arguments={"text": f"token_{i}"},
+                ok=True,
+                output_paths=["sanic/http/http1.py"],
+                hit_count=2,
+            )
+            for i in range(1, 8)
+        ],
+    ]
+    q018_like = TurnTrajectory(
+        session_id="s-q018",
+        turn_id="t-q018",
+        repo_key="github.com/sanic-org/sanic",
+        snapshot_id="snap",
+        commit="a" * 40,
+        question="Why is Sanic rejecting HTTP/1.1 requests with duplicate headers?",
+        model_id="m1",
+        steps=steps,
+        execution_status="SUCCEEDED",
+        answer_status="answered",
+        citation_validation="complete",
+        cited_evidence_ids=["E1"],
+        cited_snippets=[{"path": "sanic/http/http1.py"}],
+        tool_calls=8,
+        task_type="flow",
+    )
+    compacted = compact_trajectory(q018_like)
+    assert any(step.call_id == "r1" for step in compacted)
+    assert len(compacted) == 2  # r1 + collapsed single find_text!
+
+    # 2. Absolute efficiency friction gate when max_tool_calls is None.
+    brute = q018_like.model_copy(update={"tool_calls": 25, "max_tool_calls": None})
+    grade_brute, reasons_brute = grade_trajectory(brute)
+    assert grade_brute == "PASS_WITH_FRICTION"
+    assert any(r.startswith("excessive_tool_calls:") for r in reasons_brute)
+
+    # 3. High uncited read_lines ratio triggers friction even under 20 tool calls.
+    uncited_steps = [
+        ToolStepSummary(
+            call_id="r_good",
+            name="read_lines",
+            arguments={"ranges": [{"path": "a.py", "start_line": 1, "end_line": 10}]},
+            ok=True,
+            evidence_ids=["E1"],
+            hit_count=1,
+        ),
+        *[
+            ToolStepSummary(
+                call_id=f"r_bad_{i}",
+                name="read_lines",
+                arguments={"ranges": [{"path": f"noise_{i}.py", "start_line": 1, "end_line": 10}]},
+                ok=True,
+                evidence_ids=[f"E{i+10}"],
+                hit_count=1,
+            )
+            for i in range(6)
+        ],
+    ]
+    wasteful = q018_like.model_copy(update={"steps": uncited_steps, "tool_calls": 7})
+    grade_waste, reasons_waste = grade_trajectory(wasteful)
+    assert grade_waste == "PASS_WITH_FRICTION"
+    assert any(r.startswith("high_uncited_read_ratio:") for r in reasons_waste)
+
+    # 4. English stopwords + repo name stripping for global memories.
+    factors = extract_heuristic_factors(
+        "Why is Sanic rejecting HTTP/1.1 requests with duplicate headers?",
+        "flow",
+        exclude_repo_key="github.com/sanic-org/sanic",
+    )
+    lowered_factors = {f.lower() for f in factors}
+    assert "why" not in lowered_factors
+    assert "is" not in lowered_factors
+    assert "sanic" not in lowered_factors
+
+    raw_global = MemoryEntry(
+        memory_id="mem_global_test",
+        scope="global",
+        repo_key=None,
+        task_type="flow",
+        title="排查 Sanic 请求头校验逻辑",
+        key_facts=["Sanic", "duplicate headers", "HTTP/1.1"],
+        script=["不要在 Sanic 文档目录中泛读"],
+    )
+    cleaned = desensitize_entry(raw_global, source_repo_key="github.com/sanic-org/sanic")
+    assert "sanic" not in cleaned.model_dump_json().lower()
+    assert "Sanic" not in cleaned.key_facts
+    assert "HTTP/1.1" in cleaned.key_facts

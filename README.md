@@ -6,36 +6,40 @@
 
 RepoAgent 是一个在本地运行的代码仓库问答工具。添加公开 GitHub 仓库后，可以询问功能实现、调用流程或异常条件，并通过回答中的文件路径、行号和源码片段核对结论。
 
-版本 **v1.2.0-rc.1**，图谱问答预发行版。
+版本 **v1.2.0-rc.1**，统一图谱问答主干版（CLI 与 Web 本地服务均由 `graph_v3` 驱动，支持可选 MemP 程序性记忆）。
 
-## 图谱问答
+## 图谱问答与统一命令行
 
-`repoagent-graph` 按固定 Git 提交读取源码，以 Tree-sitter 构建 SQLite 静态代码图谱。六个只读工具支持文件导航、文本查找、定义定位、关系查询、行为探索和分段读源。行为探索结合 BM25 和可选的本地向量索引。静态关系的覆盖和歧义由工具结果报告。
+`repoagent`（兼容别名 `repoagent-graph`）按固定 Git 提交读取源码，以 Tree-sitter 构建 SQLite 静态代码图谱。六个只读工具支持文件导航、文本查找、定义定位、关系查询、行为探索和批量分段读源。行为探索结合 BM25 和可选的本地向量索引；静态关系的覆盖和歧义由工具结果显式报告。
 
-模型请求中的工具说明分别描述功能和适用场景。主提示根据问题类型约束查证深度与交卷条件。模型按段提交证据 ID，宿主校验并生成源码引用。
+模型请求中的工具说明和参数 Schema 明确分工与适用场景；主提示约束工具协同、查证深度与收敛边界；模型按段提交证据 ID，宿主校验并生成源码引用。开启 `--memory-mode proceduralization` 时，还可复用脱敏后的程序性记忆（MemP）辅助工具规划与避坑。
 
 安装步骤见下文。以下示例在 PowerShell 中使用已存在的 Git 仓库，`prepare` 输出固定快照 ID，之后可重用该 ID。
 
 ```powershell
-$graph = '.\.venv\Scripts\repoagent-graph.exe'
-$snapshot = (& $graph prepare ./example-repository --ref HEAD | ConvertFrom-Json).snapshot_id
-& $graph build $snapshot
-& $graph status $snapshot
-& $graph tools $snapshot
+$cli = '.\.venv\Scripts\repoagent.exe'
+$snapshot = (& $cli prepare ./example-repository --ref HEAD | ConvertFrom-Json).snapshot_id
+& $cli build $snapshot
+& $cli status $snapshot
+& $cli tools $snapshot
 ```
 
 模型配置完成后，可在会话中提问并读取引用。作答会将相关问题和源码发送到所配置的模型服务。
 
 ```powershell
-& $graph ask $snapshot '这个功能在哪里定义？' --session audit --model-config config/model.json --env-file .env
-& $graph citation $snapshot 1 --session audit
+& $cli ask $snapshot '这个功能在哪里定义？' --session audit --model-config config/model.json --env-file .env
+& $cli citation $snapshot 1 --session audit
 ```
 
 图谱数据默认保存在 `.repoagent-graph-v3/`。向量检索需要安装 `./python[graph-vectors]`，准备对应的本地 E5 ONNX 模型及分词器，并在构建时指定 `--model-dir` 和 `build --vectors`。查询时使用同一模型目录。
 
 ## Web 服务
 
-Web 服务提供现有的仓库池、对话和证据核对界面，启动步骤见下文。图谱问答由上方的独立 CLI 提供。
+Web 服务（`repoagent web` / `python -m repoagent.web`）已统一切换至 `graph_v3` 后端，提供仓库池（支持本地 Git 仓库 `--repo NAME=PATH[@REF]`、旧版快照 `--snapshot` 与公开 GitHub 仓库）、多轮对话、执行轨迹、代码引用核对与可选 MemP（`--memory-mode`）支持：
+
+```powershell
+& $cli web --repo demo=./example-repository --model-config config/model.json --env-file .env --port 8765
+```
 
 ## 可以用它做什么
 
