@@ -228,6 +228,12 @@ def _add_memory_subparser(commands):
         default=None,
         help="Optional per-turn tool-call budget cap (defaults to Limits.max_tool_calls=20)",
     )
+    train_cmd.add_argument(
+        "--reference-evidence",
+        type=Path,
+        default=None,
+        help="Optional training-only Reference Evidence Set JSON for EvidenceBench-assisted MemP gating and reflection",
+    )
     _add_ask_memory_args(
         train_cmd, default_mode="proceduralization", default_update="adjustment"
     )
@@ -674,12 +680,18 @@ def _memory_train_command(command, root, embedder=None, memory_embedder=None):
         ) as service,
     ):
         answers = GraphAnswers(session, memory=service)
+        reference_evidence = None
+        if getattr(command, "reference_evidence", None):
+            from .memory.evidence_eval import load_reference_evidence
+
+            reference_evidence = load_reference_evidence(command.reference_evidence)
         summary = run_training_batch(
             answers,
             questions,
             model_factory,
             limits=_limits_from_command(command),
             resume=not command.no_resume,
+            reference_evidence=reference_evidence,
             on_progress=lambda event: emit(event, sys.stderr),
         )
         emit(summary)

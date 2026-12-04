@@ -44,6 +44,7 @@ def run_training_batch(
     *,
     limits=None,
     resume: bool = True,
+    reference_evidence: tuple[dict[str, list[dict]], dict[str, list[dict]]] | None = None,
     on_progress: Callable[[dict], None] = lambda _event: None,
 ) -> dict:
     """Run questions sequentially so MemP evolves serially across tasks."""
@@ -73,11 +74,16 @@ def run_training_batch(
             continue
         model = model_factory(idx, item)
         task_type: TaskType | None = item.get("task_type")
+        ref_spans = None
+        if reference_evidence is not None:
+            by_id, by_question = reference_evidence
+            ref_spans = by_id.get(item["id"]) or by_question.get(question)
         result = answers.ask(
             question,
             model,
             limits=limits,
             task_type_hint=task_type,
+            reference_spans=ref_spans,
         )
         completed_questions.add(question)
         mem_meta = result.get("memory") or {}

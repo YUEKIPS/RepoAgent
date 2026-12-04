@@ -97,13 +97,12 @@ def build_payload(
     if request.procedural_memory:
         content["procedural_memory_guidance_not_source_evidence"] = {
             "usage_note": (
-                "Procedural memory protocol (follow strategy, verify in source): "
-                "1) When planning round-1 tools, follow each entry's script (tool order, verification checks, convergence stop condition) "
-                "and trajectory_exemplar (replace placeholder args with current repo targets); avoid unscoped repo-wide scans or serial single-range reads; "
-                "2) Check anti_patterns before calling tools to avoid known detours or missed branches; "
-                "3) If the current repo layout differs, hits are empty, or graph coverage is partial, pivot immediately to equivalent tools instead of forcing the template; "
-                "4) Strict evidence boundary: these entries are strategy hints only and NEVER source evidence for the current repo—never cite them or assume placeholder paths/symbols exist; "
-                "all conclusions and evidence_ids must come solely from source snippets read in this turn."
+                "Procedural memory hints (supplementary checklist only—NEVER source evidence): "
+                "1) Use scripts and trajectory_exemplar as optional workflow reminders (verification checks, static graph hops, scoped searches, batched reads); "
+                "NEVER let them suppress explore_behavior on open/unknown-entry questions or trigger premature stopping before all core definitions, branches, and callers are verified in source; "
+                "2) Check anti_patterns to avoid known detours or missed branches; "
+                "3) If the current repo layout differs or a probe misses, pivot immediately to equivalent tools; "
+                "4) Strict evidence boundary: never cite these entries or assume placeholder paths/symbols exist—all conclusions and evidence_ids must come solely from source snippets read in this turn."
             ),
             "entries": request.procedural_memory,
         }

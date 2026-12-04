@@ -29,6 +29,7 @@ def extract_tool_step_summary(observation) -> ToolStepSummary:
     evidence_ids = _collect_evidence_ids(result)
     output_paths = _collect_output_paths(call.name, result)
     output_symbol_ids = _collect_output_symbol_ids(result)
+    read_spans = _collect_read_spans(call.name, result)
     hit_count = _infer_hit_count(call.name, result)
     truncated = bool(result.get("truncated", False))
     return ToolStepSummary(
@@ -40,6 +41,7 @@ def extract_tool_step_summary(observation) -> ToolStepSummary:
         evidence_ids=evidence_ids,
         output_paths=output_paths,
         output_symbol_ids=output_symbol_ids,
+        read_spans=read_spans,
         hit_count=hit_count,
         truncated=truncated,
     )
@@ -101,6 +103,32 @@ def _collect_output_symbol_ids(result: dict, *, limit: int = 64) -> list[str]:
                 add(rel.get("source"))
                 add(rel.get("target"))
     return found
+
+
+def _collect_read_spans(tool_name: str, result: dict, *, limit: int = 32) -> list[dict]:
+    spans: list[dict] = []
+
+    def add(path, sl, el):
+        if len(spans) >= limit or not isinstance(path, str) or not path:
+            return
+        if sl is None or el is None:
+            return
+        try:
+            s_i, e_i = int(sl), int(el)
+        except (TypeError, ValueError):
+            return
+        if s_i > 0 and e_i > 0:
+            spans.append({"path": path, "start_line": min(s_i, e_i), "end_line": max(s_i, e_i)})
+
+    if tool_name == "read_lines":
+        for item in result.get("items") or []:
+            if isinstance(item, dict):
+                add(item.get("path"), item.get("start_line"), item.get("end_line"))
+    elif tool_name == "explore_behavior":
+        for win in result.get("windows") or []:
+            if isinstance(win, dict):
+                add(win.get("path"), win.get("start_line"), win.get("end_line"))
+    return spans
 
 
 def _infer_hit_count(tool_name: str, result: dict) -> int | None:
@@ -589,6 +617,7 @@ def _backfill_steps_from_events(con, session_id: str, *, citations: list[dict] =
                 evidence_ids=eids,
                 output_paths=_collect_output_paths(row["name"], inner),
                 output_symbol_ids=_collect_output_symbol_ids(inner),
+                read_spans=_collect_read_spans(row["name"], inner),
                 hit_count=_infer_hit_count(row["name"], inner),
                 truncated=bool(inner.get("truncated", False)),
             )

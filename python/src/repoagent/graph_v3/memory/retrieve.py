@@ -272,6 +272,18 @@ class MemoryRetriever:
                 scored.append((final, avefact, bm25, entry))
 
         scored.sort(key=lambda item: (-item[0], -item[3].stats.success_rate, item[3].memory_id))
+        selected: list[tuple[float, float | None, float, MemoryEntry]] = []
+        for item in scored:
+            if len(selected) >= config.top_k:
+                break
+            _final, item_avefact, _bm25, _entry = item
+            if (
+                selected
+                and item_avefact is not None
+                and item_avefact < config.second_entry_min_score
+            ):
+                continue
+            selected.append(item)
         recalled = [
             RecalledMemory(
                 entry=entry,
@@ -280,9 +292,7 @@ class MemoryRetriever:
                 bm25_score=round(bm25, 4),
                 rank=idx,
             )
-            for idx, (final, avefact, bm25, entry) in enumerate(
-                scored[: config.top_k], start=1
-            )
+            for idx, (final, avefact, bm25, entry) in enumerate(selected, start=1)
         ]
         return recalled, {
             "backend": backend,

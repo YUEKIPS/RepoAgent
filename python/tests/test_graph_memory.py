@@ -1355,7 +1355,8 @@ def test_online_embedder_interface_and_anti_collapse_gating(tmp_path):
         retriever = MemoryRetriever(store, embedder=online)
         cfg = MemoryConfig(mode="proceduralization", scope="global", top_k=2)
         assert cfg.max_anti_patterns == 3
-        assert cfg.vector_min_score == 0.45
+        assert cfg.vector_min_score == 0.48
+        assert cfg.second_entry_min_score == 0.58
 
         # Orthogonal topic ("signal handling") gets avefact=0.0 -> blocked cleanly (0 recalled!).
         recalled, _ = retriever.retrieve("How does signal handling work?", repo_key=None, config=cfg)
@@ -1596,3 +1597,158 @@ def test_layered_repo_landmarks_single_root_and_scope_split(tmp_path):
         assert "SSHHTTPAdapter" in repo_entries[0].model_dump_json()
     finally:
         store.close()
+
+
+def test_evidence_guided_memp_update_and_second_entry_gate(tmp_path, prepared_graph, capsys):
+    """EvidenceBench feedback gates MemP build/adjust anonymously, and second_entry_min_score prunes 2nd hits."""
+    from repoagent.graph_v3.memory.evidence_eval import evaluate_trajectory_evidence
+    from repoagent.graph_v3.memory.updater import grade_trajectory
+
+    refs = [
+        {"path": "api/handler.py", "start_line": 1, "end_line": 4, "tier": "primary", "weight": 1.0},
+        {"path": "service/order.py", "start_line": 1, "end_line": 4, "tier": "primary", "weight": 1.0},
+    ]
+
+    # 1. Trajectory that misses core file service/order.py -> FAIL even with complete citations.
+    shallow = TurnTrajectory(
+        session_id="s-ev",
+        turn_id="t-ev-1",
+        repo_key="demo",
+        snapshot_id="snap",
+        commit="a" * 40,
+        question="How does handle call submit?",
+        model_id="m1",
+        steps=[
+            ToolStepSummary(
+                call_id="c1",
+                name="read_lines",
+                arguments={"ranges": [{"path": "api/handler.py", "start_line": 1, "end_line": 4}]},
+                ok=True,
+                hit_count=1,
+                evidence_ids=["E1"],
+                read_spans=[{"path": "api/handler.py", "start_line": 1, "end_line": 4}],
+            )
+        ],
+        execution_status="SUCCEEDED",
+        answer_status="answered",
+        citation_validation="complete",
+        cited_evidence_ids=["E1"],
+        cited_snippets=[{"path": "api/handler.py", "start_line": 1, "end_line": 4}],
+        tool_calls=1,
+        max_tool_calls=20,
+        task_type="flow",
+    )
+    fb_shallow = evaluate_trajectory_evidence(shallow, refs)
+    assert fb_shallow is not None
+    assert "missed_core_evidence" in fb_shallow["diagnosis"]
+    # Anonymized: no file paths or symbol names leak into evidence_feedback!
+    assert "api/handler.py" not in json.dumps(fb_shallow)
+    assert "service/order.py" not in json.dumps(fb_shallow)
+    grade_s, reasons_s = grade_trajectory(shallow.model_copy(update={"evidence_feedback": fb_shallow}))
+    assert grade_s == "FAIL" and "evidence:missed_core_evidence" in reasons_s
+
+    # 2. Clean trajectory covering both core spans with high precision -> PASS_HIGH_QUALITY.
+    clean = shallow.model_copy(
+        update={
+            "steps": [
+                ToolStepSummary(
+                    call_id="c1",
+                    name="read_lines",
+                    arguments={"ranges": []},
+                    ok=True,
+                    hit_count=2,
+                    evidence_ids=["E1", "E2"],
+                    read_spans=[
+                        {"path": "api/handler.py", "start_line": 1, "end_line": 4},
+                        {"path": "service/order.py", "start_line": 1, "end_line": 4},
+                    ],
+                )
+            ],
+            "cited_evidence_ids": ["E1", "E2"],
+            "cited_snippets": [
+                {"path": "api/handler.py", "start_line": 1, "end_line": 4},
+                {"path": "service/order.py", "start_line": 1, "end_line": 4},
+            ],
+        }
+    )
+    fb_clean = evaluate_trajectory_evidence(clean, refs)
+    assert fb_clean is not None and fb_clean["diagnosis"] == []
+    grade_c, reasons_c = grade_trajectory(clean.model_copy(update={"evidence_feedback": fb_clean}))
+    assert grade_c == "PASS_HIGH_QUALITY" and reasons_c == []
+
+    # 3. second_entry_min_score filters out weak 2nd entry while preserving Rank-1 and ultra-strong Rank-2.
+    class ControlledEmbedder:
+        dimension = 2
+        identity = "ctrl-2d"
+
+        def embed(self, texts, *, query=False):
+            out = []
+            for t in texts:
+                low = t.lower()
+                if query:
+                    v = (1.0, 0.0)
+                elif "strong2" in low:
+                    v = (0.65, math.sqrt(1 - 0.65**2))
+                elif "weak2" in low:
+                    v = (0.50, math.sqrt(1 - 0.50**2))
+                else:
+                    v = (0.52, math.sqrt(1 - 0.52**2))
+                out.append(struct.pack("<2f", *v))
+            return out
+
+    store = MemoryStore(tmp_path / "gate2.sqlite3")
+    try:
+        store.save_entry(MemoryEntry(memory_id="m1", scope="global", task_type="flow", title="Rank1", key_facts=["trace flow rank1"], script=["s1"]))
+        store.save_entry(MemoryEntry(memory_id="m_weak2", scope="global", task_type="flow", title="Weak2", key_facts=["trace flow weak2"], script=["s2"]))
+        retriever = MemoryRetriever(store, embedder=ControlledEmbedder())
+        cfg = MemoryConfig(mode="proceduralization", scope="global", top_k=3, vector_min_score=0.48, second_entry_min_score=0.58)
+        recalled, _ = retriever.retrieve("trace flow", repo_key="demo", config=cfg)
+        assert [r.entry.memory_id for r in recalled] == ["m1"]
+
+        store.save_entry(MemoryEntry(memory_id="m_strong2", scope="global", task_type="flow", title="Strong2", key_facts=["trace flow strong2"], script=["s3"]))
+        recalled2, _ = retriever.retrieve("trace flow", repo_key="demo", config=cfg)
+        assert [r.entry.memory_id for r in recalled2] == ["m_strong2"]
+
+        # With second_entry_min_score=0.50, all >= 0.50 entries are admitted.
+        cfg_open = cfg.model_copy(update={"second_entry_min_score": 0.50})
+        recalled3, _ = retriever.retrieve("trace flow", repo_key="demo", config=cfg_open)
+        assert [r.entry.memory_id for r in recalled3] == ["m_strong2", "m1", "m_weak2"]
+    finally:
+        store.close()
+
+    # 4. End-to-end CLI memory train --reference-evidence blocks building a memory when core evidence is missed.
+    root, snapshot, _ = prepared_graph
+    qfile = tmp_path / "train_ev.jsonl"
+    qfile.write_text(json.dumps({"id": "t1", "question": "How does handle call submit?"}) + "\n", encoding="utf-8")
+    ref_file = tmp_path / "ref_ev.json"
+    ref_file.write_text(
+        json.dumps({"tasks": {"t1": {"spans": refs}}}),
+        encoding="utf-8",
+    )
+    script_file = tmp_path / "train_ev_script.json"
+    script_file.write_text(
+        json.dumps([[read("c1", "api/handler.py", 1, 4), answer("E1")]]),
+        encoding="utf-8",
+    )
+    mem_db = tmp_path / "train_ev_mem.sqlite3"
+    assert (
+        main(
+            [
+                "--data", str(root),
+                "memory", "train", snapshot, str(qfile),
+                "--session", "tr-ev",
+                "--script", str(script_file),
+                "--memory-scope", "global",
+                "--memory-update", "adjustment",
+                "--memory-db", str(mem_db),
+                "--reference-evidence", str(ref_file),
+            ]
+        )
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out)
+    item0 = out["items"][0]
+    assert item0["update"]["grade"] == "FAIL"
+    assert "missed_core_evidence" in item0["update"]["evidence_feedback"]["diagnosis"]
+    with MemoryStore(mem_db) as check_store:
+        assert check_store.list_entries(scope="global", status="active") == []

@@ -269,6 +269,7 @@ class GraphAnswers:
         log_text=None,
         on_progress=None,
         include_trace=False,
+        reference_spans=None,
     ):
         limits = limits or Limits()
         query = Query(workspace=self.workspace, question=question, log_text=log_text)
@@ -396,8 +397,14 @@ class GraphAnswers:
                 elapsed=elapsed,
                 memory_meta=memory_meta,
                 task_type_hint=task_type_hint,
+                reference_spans=reference_spans,
             )
             update_outcome = self.memory.finish_turn(trajectory)
+            if trajectory.evidence_feedback is not None:
+                update_outcome = {
+                    **update_outcome,
+                    "evidence_feedback": trajectory.evidence_feedback,
+                }
             result["memory"] = memory_meta | {"update": update_outcome}
             with self.db:
                 self.db.execute(
@@ -418,7 +425,9 @@ class GraphAnswers:
         elapsed,
         memory_meta,
         task_type_hint,
+        reference_spans=None,
     ):
+        from .memory.evidence_eval import evaluate_trajectory_evidence
         from .memory.models import TurnTrajectory
         from .memory.service import extract_tool_step_summary
 
@@ -445,7 +454,7 @@ class GraphAnswers:
         cache_hits = sum(
             int(call.cache_hit_input_tokens or 0) for call in usage.service_calls
         )
-        return TurnTrajectory(
+        trajectory = TurnTrajectory(
             session_id=self.session.id,
             turn_id=turn_id,
             repo_key=memory_meta["repo_key"],
@@ -479,6 +488,11 @@ class GraphAnswers:
             elapsed_seconds=elapsed,
             task_type=task_type_hint or memory_meta["task_type"],
         )
+        if reference_spans:
+            ev_fb = evaluate_trajectory_evidence(trajectory, reference_spans)
+            if ev_fb is not None:
+                trajectory = trajectory.model_copy(update={"evidence_feedback": ev_fb})
+        return trajectory
 
 
 class GraphAnswerTurn:

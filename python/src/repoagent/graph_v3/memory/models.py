@@ -27,7 +27,8 @@ class MemoryConfig(BaseModel):
     scope: MemoryScope = "layered"
     top_k: int = Field(default=3, ge=0, le=20)
     min_score: float = Field(default=0.18, ge=0.0, le=1.0)
-    vector_min_score: float = Field(default=0.45, ge=0.0, le=1.0)
+    vector_min_score: float = Field(default=0.48, ge=0.0, le=1.0)
+    second_entry_min_score: float = Field(default=0.58, ge=0.0, le=1.0)
     update: UpdateMode = "off"
     use_judge: bool = False
     use_llm_keywords: bool = False
@@ -126,6 +127,7 @@ class ToolStepSummary(BaseModel):
     evidence_ids: list[str] = Field(default_factory=list)
     output_paths: list[str] = Field(default_factory=list)
     output_symbol_ids: list[str] = Field(default_factory=list)
+    read_spans: list[dict] = Field(default_factory=list)
     hit_count: int | None = None
     truncated: bool = False
 
@@ -166,3 +168,4 @@ class TurnTrajectory(BaseModel):
     elapsed_seconds: float = 0.0
     task_type: TaskType = "general"
     judge: JudgeVerdict | None = None
+    evidence_feedback: dict | None = None

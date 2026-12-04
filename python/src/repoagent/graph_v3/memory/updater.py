@@ -29,6 +29,8 @@ ADJUST_SYSTEM = (
     "do NOT modify innocent or off-topic memories. Then output a concise revised ENGLISH script and ONE concrete, tool/argument-level anti_pattern (no vague platitudes). "
     "NEVER write rigid call-count caps (such as 'at most 1 find_text' or 'cap at 2 find_definitions rounds') that risk premature stopping or incomplete answers; "
     "instead prescribe scoping by path/language, batching read_lines, verifying exact definition line anchors before citing, and switching tools after an empty hit. "
+    "When optional anonymized evidence_feedback is present: treat 'missed_core_evidence' as under-exploration/premature stopping (strengthen cross-module verification, explore_behavior, and query_relations rather than restricting steps), "
+    "and treat 'low_evidence_precision' / 'slow_core_discovery' / 'high_wasted_calls' as unfocused wandering (strengthen explore_behavior opening, scoped find_text, and batched read_lines). "
     "Strict abstraction for scope=='global' memories: NEVER include repository names, file paths, line numbers, symbol_ids, evidence IDs, "
     "OR repo-specific class/method/function/parameter names (replace concrete names with <target_class>, <target_method>, <flag_param>, <module_dir>). "
     "For scope=='repo' memories, concrete relative file paths and symbol names from this repository may be kept (still NEVER line numbers, symbol_ids, or evidence IDs). "
@@ -84,6 +86,14 @@ def grade_trajectory(trajectory: TurnTrajectory) -> tuple[QualityGrade, list[str
                 reasons.append(f"high_uncited_read_ratio:{uncited_reads}/{len(read_steps)}")
     if trajectory.citation_validation == "partial" or trajectory.tool_calls == 0:
         return "FAIL", reasons
+    ev_fb = trajectory.evidence_feedback or {}
+    ev_diag = [str(tag) for tag in (ev_fb.get("diagnosis") or []) if tag]
+    if ev_diag:
+        for tag in ev_diag:
+            if tag not in reasons:
+                reasons.append(f"evidence:{tag}")
+        if "missed_core_evidence" in ev_diag:
+            return "FAIL", reasons
     if reasons:
         return "PASS_WITH_FRICTION", reasons
     if trajectory.citation_validation == "complete":
@@ -456,6 +466,8 @@ class MemoryUpdater:
                 for entry in recalled
             ],
         }
+        if trajectory.evidence_feedback:
+            payload["evidence_feedback"] = trajectory.evidence_feedback
         try:
             raw = self.llm.complete_json(
                 ADJUST_SYSTEM,
@@ -478,6 +490,10 @@ class MemoryUpdater:
             tip = "Never emit evidence_ids absent from the latest host_control allowed_source_evidence_ids list; verify each ID before answering."
         elif "missing_paragraph_evidence" in issue_codes or "partial_citations" in reasons:
             tip = "Bind every answer paragraph to valid evidence_ids returned by read_lines or explore_behavior in this turn; record unsupported gaps in limitations."
+        elif "evidence:missed_core_evidence" in reasons:
+            tip = "Do not stop after reading only a surface entry; trace core definitions and cross-module callers via explore_behavior and query_relations before answering."
+        elif "evidence:low_evidence_precision" in reasons or "evidence:slow_core_discovery" in reasons:
+            tip = "Open with explore_behavior or scoped find_definitions to reach core symbols early instead of browsing unrelated files."
         elif "tool_budget_pressure" in reasons:
             tip = "Stop and answer once target definitions and branch/error paths are verified; avoid redundant reads or unrelated call chains."
         elif "insufficient_evidence" in reasons:
