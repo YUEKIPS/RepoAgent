@@ -1407,3 +1407,103 @@ def test_online_embedder_interface_and_anti_collapse_gating(tmp_path):
             config=MemoryConfig(mode="proceduralization", scope="global", update="adjustment"),
         )
         assert out_fric["actions"] == []
+
+
+def test_full_and_head_tail_diagnostic_trace_budget_gate_and_cli_max_tool_calls(
+    prepared_graph, capsys, tmp_path
+):
+    from repoagent.graph_v3.memory.desensitize import format_tool_trace
+    from repoagent.graph_v3.memory.updater import grade_trajectory
+
+    # 1. <= 30 steps: preserves ALL 20 steps (including tail steps 16-20!) with lightweight diagnostic tags.
+    steps_20 = [
+        ToolStepSummary(
+            call_id=f"f{i}",
+            name="find_text",
+            arguments={"text": f"tok_{i}", **({"path": "pkg"} if i % 2 == 0 else {})},
+            ok=True,
+            hit_count=3,
+        )
+        for i in range(1, 18)
+    ] + [
+        ToolStepSummary(
+            call_id="r18",
+            name="read_lines",
+            arguments={"ranges": [{"path": "a.py", "start_line": 1, "end_line": 20}, {"path": "b.py", "start_line": 1, "end_line": 10}]},
+            ok=True,
+            evidence_ids=["E1"],
+            hit_count=2,
+            truncated=True,
+        ),
+        ToolStepSummary(
+            call_id="r19",
+            name="read_lines",
+            arguments={"ranges": [{"path": "c.py", "start_line": 1, "end_line": 10}]},
+            ok=True,
+            evidence_ids=["E2"],
+            hit_count=1,
+        ),
+        ToolStepSummary(
+            call_id="q20",
+            name="query_relations",
+            arguments={"symbol_id": "a" * 64, "direction": "out"},
+            ok=True,
+            hit_count=2,
+        ),
+    ]
+    traj20 = TurnTrajectory(
+        session_id="s-trace",
+        turn_id="t-trace",
+        repo_key="github.com/org/repo",
+        snapshot_id="snap",
+        commit="a" * 40,
+        question="Trace complex architecture",
+        model_id="m1",
+        steps=steps_20,
+        execution_status="SUCCEEDED",
+        answer_status="answered",
+        citation_validation="complete",
+        cited_evidence_ids=["E1"],
+        tool_calls=20,
+        max_tool_calls=20,
+        task_type="flow",
+    )
+    trace20 = format_tool_trace(traj20)
+    assert len(trace20) == 20
+    assert trace20[0]["step"] == 1 and trace20[0]["scoped"] is False
+    assert trace20[1]["step"] == 2 and trace20[1]["scoped"] is True
+    assert trace20[17]["step"] == 18 and trace20[17]["ranges"] == 2 and trace20[17]["cited"] is True and trace20[17]["truncated"] is True
+    assert trace20[18]["step"] == 19 and trace20[18]["ranges"] == 1 and trace20[18]["cited"] is False
+    assert trace20[19]["step"] == 20 and trace20[19]["tool"] == "query_relations"
+
+    # 2. > 30 steps: preserves head 10 + omitted_steps marker + tail 20.
+    steps_35 = [
+        ToolStepSummary(call_id=f"c{i}", name="find_text", arguments={"text": "x", "path": "p"}, ok=True, hit_count=1)
+        for i in range(1, 36)
+    ]
+    trace35 = format_tool_trace(traj20.model_copy(update={"steps": steps_35, "tool_calls": 35}))
+    assert len(trace35) == 31
+    assert trace35[9]["step"] == 10
+    assert trace35[10] == {"omitted_steps": 5}
+    assert trace35[11]["step"] == 16 and trace35[-1]["step"] == 35
+
+    # 3. tool_budget_pressure triggers only when reaching max_tool_calls (18/20 is PASS_HIGH_QUALITY, 20/20 is PASS_WITH_FRICTION).
+    traj18 = traj20.model_copy(update={"steps": steps_20[:18], "tool_calls": 18, "max_tool_calls": 20})
+    grade18, reasons18 = grade_trajectory(traj18)
+    assert grade18 == "PASS_HIGH_QUALITY" and reasons18 == []
+    grade20, reasons20 = grade_trajectory(traj20)
+    assert grade20 == "PASS_WITH_FRICTION" and "tool_budget_pressure" in reasons20
+
+    # 4. CLI --max-tool-calls passes custom Limits cleanly without breaking default=20.
+    root, snapshot, _ = prepared_graph
+    script_file = tmp_path / "cap_script.json"
+    script_file.write_text(
+        json.dumps([read("c1", "auth.py", 1, 2), answer("E1")]),
+        encoding="utf-8",
+    )
+    assert main([
+        "--data", str(root), "ask", snapshot, "Where is auth?",
+        "--session", "cli-cap", "--max-tool-calls", "30", "--script", str(script_file),
+    ]) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["execution_status"] == "SUCCEEDED"

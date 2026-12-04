@@ -444,3 +444,53 @@ def has_repo_specific_structure(trajectory: TurnTrajectory) -> bool:
         if len(parts) > 1:
             dirs.add(parts[0])
     return len(dirs) >= 2
+
+
+def format_tool_trace(
+    trajectory: TurnTrajectory,
+    *,
+    max_steps: int = 30,
+    head: int = 10,
+    tail: int = 20,
+    include_evidence_ids: bool = False,
+) -> list[dict]:
+    """Render a compact, path-free diagnostic tool trace preserving full or head+tail steps."""
+    steps = trajectory.steps or []
+    cited_ids = set(trajectory.cited_evidence_ids or ())
+
+    def _summarize(step_no: int, step) -> dict:
+        args = step.arguments or {}
+        item: dict = {
+            "step": step_no,
+            "tool": step.name,
+            "ok": step.ok,
+        }
+        if step.error_code:
+            item["error"] = step.error_code
+        if step.hit_count is not None:
+            item["hit_count"] = step.hit_count
+        if step.name in {"find_text", "list_files", "explore_behavior"}:
+            item["scoped"] = bool(args.get("path") or args.get("language"))
+        elif step.name == "read_lines":
+            item["ranges"] = len(args.get("ranges") or [])
+        if step.evidence_ids:
+            item["cited"] = bool(set(step.evidence_ids) & cited_ids)
+            if include_evidence_ids:
+                item["evidence_ids"] = list(step.evidence_ids)
+        if step.truncated:
+            item["truncated"] = True
+        return item
+
+    total = len(steps)
+    if total <= max_steps or head + tail >= total:
+        return [_summarize(idx, step) for idx, step in enumerate(steps, start=1)]
+
+    omitted = total - head - tail
+    rendered = [_summarize(idx, step) for idx, step in enumerate(steps[:head], start=1)]
+    rendered.append({"omitted_steps": omitted})
+    tail_start = total - tail + 1
+    rendered.extend(
+        _summarize(idx, step)
+        for idx, step in enumerate(steps[-tail:], start=tail_start)
+    )
+    return rendered

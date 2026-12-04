@@ -222,6 +222,12 @@ def _add_memory_subparser(commands):
         default="v2",
         help="Prompt and tool-schema profile (v2=upgraded default, legacy=v1.2.0-rc.1 baseline)",
     )
+    train_cmd.add_argument(
+        "--max-tool-calls",
+        type=int,
+        default=None,
+        help="Optional per-turn tool-call budget cap (defaults to Limits.max_tool_calls=20)",
+    )
     _add_ask_memory_args(
         train_cmd, default_mode="proceduralization", default_update="adjustment"
     )
@@ -344,6 +350,12 @@ def parser():
                 default="v2",
                 help="Prompt and tool-schema profile (v2=upgraded default, legacy=v1.2.0-rc.1 baseline)",
             )
+            command.add_argument(
+                "--max-tool-calls",
+                type=int,
+                default=None,
+                help="Optional per-turn tool-call budget cap (defaults to Limits.max_tool_calls=20)",
+            )
             _add_ask_memory_args(command, default_mode="off", default_update="off")
         if name in {"citation", "report"}:
             command.add_argument(
@@ -412,6 +424,18 @@ def _should_attach_memory(command) -> bool:
     )
 
 
+def _limits_from_command(command):
+    max_tools = getattr(command, "max_tool_calls", None)
+    if max_tools is None:
+        return None
+    from repoagent.execution.limits import Limits
+
+    return Limits(
+        max_tool_calls=max_tools,
+        max_model_requests=max(20, max_tools),
+    )
+
+
 def answer_command(command, session, root, adapter, embedder=None):
     memory_service = None
     if command.command == "ask" and _should_attach_memory(command):
@@ -441,7 +465,9 @@ def answer_command(command, session, root, adapter, embedder=None):
                 model = ModelSession(
                     adapter, UsageStore(root / "sessions" / "qa-usage.sqlite3")
                 )
-            result = answers.ask(command.question, model)
+            result = answers.ask(
+                command.question, model, limits=_limits_from_command(command)
+            )
             emit(result)
             return {"SUCCEEDED": 0, "CANCELLED": 130}.get(result["execution_status"], 2)
         result = answers.turn(command.turn)
@@ -652,6 +678,7 @@ def _memory_train_command(command, root, embedder=None, memory_embedder=None):
             answers,
             questions,
             model_factory,
+            limits=_limits_from_command(command),
             resume=not command.no_resume,
             on_progress=lambda event: emit(event, sys.stderr),
         )

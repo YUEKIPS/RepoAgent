@@ -3,7 +3,11 @@
 import json
 
 from .builder import MemoryBuilder
-from .desensitize import desensitize_entry, extract_trajectory_identifiers
+from .desensitize import (
+    desensitize_entry,
+    extract_trajectory_identifiers,
+    format_tool_trace,
+)
 from .judge import MemoryJudge
 from .llm import MemoryLLM
 from .models import (
@@ -56,10 +60,10 @@ def grade_trajectory(trajectory: TurnTrajectory) -> tuple[QualityGrade, list[str
     if (
         trajectory.max_tool_calls is not None
         and trajectory.max_tool_calls > 0
-        and trajectory.tool_calls >= max(3, int(trajectory.max_tool_calls * 0.8))
+        and trajectory.tool_calls >= trajectory.max_tool_calls
     ):
         reasons.append("tool_budget_pressure")
-    elif trajectory.tool_calls > 20:
+    elif trajectory.max_tool_calls is None and trajectory.tool_calls > 20:
         reasons.append(f"excessive_tool_calls:{trajectory.tool_calls}")
     if trajectory.steps:
         empty_or_failed = sum(
@@ -422,15 +426,9 @@ class MemoryUpdater:
             "failure_or_friction_reasons": reasons,
             "initial_citation_issues": trajectory.initial_issues,
             "judge_critique": trajectory.judge.critique if trajectory.judge else "",
-            "tool_trace": [
-                {
-                    "tool": step.name,
-                    "ok": step.ok,
-                    "error": step.error_code,
-                    "hit_count": step.hit_count,
-                }
-                for step in trajectory.steps[:15]
-            ],
+            "tool_calls_total": trajectory.tool_calls,
+            "max_tool_calls": trajectory.max_tool_calls,
+            "tool_trace": format_tool_trace(trajectory),
             "recalled_memories": [
                 {
                     "memory_id": entry.memory_id,

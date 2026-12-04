@@ -2,6 +2,7 @@
 
 import json
 
+from .desensitize import format_tool_trace
 from .llm import MemoryLLM
 from .models import JudgeVerdict, QualityGrade, TurnTrajectory
 
@@ -66,16 +67,7 @@ class MemoryJudge:
                 }
                 for item in trajectory.cited_snippets[:8]
             ],
-            "tool_trace": [
-                {
-                    "tool": step.name,
-                    "ok": step.ok,
-                    "error": step.error_code,
-                    "hit_count": step.hit_count,
-                    "evidence_ids": step.evidence_ids,
-                }
-                for step in trajectory.steps[:20]
-            ],
+            "tool_trace": format_tool_trace(trajectory, include_evidence_ids=True),
             "repair_rounds": trajectory.repair_rounds,
             "format_retries": trajectory.format_retries,
             "tool_calls": trajectory.tool_calls,
