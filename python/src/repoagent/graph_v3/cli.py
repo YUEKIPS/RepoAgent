@@ -18,6 +18,7 @@ from .memory import (
     ProceduralMemoryService,
     load_training_questions,
     normalize_repo_key,
+    resolve_memory_embedder,
     run_training_batch,
 )
 from .session import InvestigationSession
@@ -45,7 +46,21 @@ def _add_memory_db_arg(target):
         dest="sub_memory_model_dir",
         type=Path,
         default=None,
-        help="Local E5 ONNX model directory for MemP vector retrieval only (does not build repo vectors)",
+        help="Local ONNX embedding model directory for MemP vector retrieval only (supports Qwen3-Embedding, BGE, Nomic, E5; does not build repo vectors)",
+    )
+    target.add_argument(
+        "--memory-embed-config",
+        dest="sub_memory_embed_config",
+        type=Path,
+        default=None,
+        help="Optional JSON config for an online OpenAI-compatible /v1/embeddings endpoint for MemP",
+    )
+    target.add_argument(
+        "--memory-embed-env-file",
+        dest="sub_memory_embed_env_file",
+        type=Path,
+        default=None,
+        help="Optional local credential file for --memory-embed-config",
     )
 
 
@@ -254,7 +269,17 @@ def parser():
     root.add_argument(
         "--memory-model-dir",
         type=Path,
-        help="Directory with the pinned local E5 ONNX files for MemP vector retrieval only (skips repo code vectors)",
+        help="Local ONNX embedding model directory for MemP vector retrieval only (Qwen3-Embedding, BGE, Nomic, E5; skips repo code vectors)",
+    )
+    root.add_argument(
+        "--memory-embed-config",
+        type=Path,
+        help="Optional JSON config for an online OpenAI-compatible /v1/embeddings endpoint for MemP",
+    )
+    root.add_argument(
+        "--memory-embed-env-file",
+        type=Path,
+        help="Optional local credential file for --memory-embed-config",
     )
     root.add_argument(
         "--enriched",
@@ -663,7 +688,25 @@ def main(argv=None):
             env_mem_dir = os.environ.get("REPOAGENT_MEMORY_MODEL_DIR", "").strip()
             if env_mem_dir:
                 resolved_mem_model_dir = Path(env_mem_dir)
-        if resolved_mem_model_dir is not None:
+        resolved_embed_cfg = (
+            getattr(command, "sub_memory_embed_config", None)
+            or command.memory_embed_config
+        )
+        if resolved_embed_cfg is None:
+            env_embed_cfg = os.environ.get("REPOAGENT_MEMORY_EMBED_CONFIG", "").strip()
+            if env_embed_cfg:
+                resolved_embed_cfg = Path(env_embed_cfg)
+        resolved_embed_env = (
+            getattr(command, "sub_memory_embed_env_file", None)
+            or command.memory_embed_env_file
+            or getattr(command, "env_file", None)
+        )
+        if resolved_embed_cfg is not None:
+            memory_model = resolve_memory_embedder(
+                embed_config=resolved_embed_cfg,
+                embed_env_file=resolved_embed_env,
+            )
+        elif resolved_mem_model_dir is not None:
             memory_model = (
                 model
                 if (
@@ -671,7 +714,7 @@ def main(argv=None):
                     and resolved_model_dir is not None
                     and resolved_mem_model_dir.resolve() == resolved_model_dir.resolve()
                 )
-                else LocalE5(resolved_mem_model_dir)
+                else resolve_memory_embedder(model_dir=resolved_mem_model_dir)
             )
         else:
             memory_model = model

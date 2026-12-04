@@ -1231,7 +1231,11 @@ def test_memory_model_dir_decouples_memp_vectors_from_repo_vectors(
         def embed(self, texts, *, query=False):
             return [struct.pack("<4f", 1.0, 0.0, 0.0, 0.0) for _ in texts]
 
-    monkeypatch.setattr("repoagent.graph_v3.cli.LocalE5", _FakeE5)
+    def _fake_resolver(*, model_dir=None, embed_config=None, embed_env_file=None):
+        assert model_dir is not None and embed_config is None
+        return _FakeE5(model_dir)
+
+    monkeypatch.setattr("repoagent.graph_v3.cli.resolve_memory_embedder", _fake_resolver)
 
     # Seed one active global memory in a separate DB.
     mem_db = tmp_path / "mem_only.sqlite3"
@@ -1275,3 +1279,131 @@ def test_memory_model_dir_decouples_memp_vectors_from_repo_vectors(
     assert ask_out["memory"]["recalled"][0]["memory_id"] == "mem_decoupled"
     assert not (root / "vectors").exists()
     assert created_dirs and all(d == fake_model_dir for d in created_dirs)
+
+
+def test_online_embedder_interface_and_anti_collapse_gating(tmp_path):
+    from repoagent.graph_v3.memory.embedder import (
+        LocalOnnxEmbedder,
+        OnlineEmbedderConfig,
+        OpenAICompatibleEmbedder,
+    )
+
+    # 1. Online OpenAI-compatible embedder loads config/env cleanly, batches, and normalizes.
+    cfg_path = tmp_path / "embed.json"
+    cfg_path.write_text(
+        OnlineEmbedderConfig(
+            model="text-embedding-3-small",
+            base_url="https://embed.example/v1",
+            api_key_env="TEST_EMBED_KEY",
+            dimensions=16,
+            batch_size=2,
+            query_prefix="q: ",
+            passage_prefix="p: ",
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    calls = []
+
+    def fake_transport(base_url, api_key, payload, timeout):
+        calls.append((base_url, payload))
+        data = []
+        for idx, text in enumerate(payload["input"]):
+            low = text.lower()
+            if "signal" in low:
+                vec = [3.0, 4.0] + [0.0] * 14
+            elif "packaging" in low:
+                vec = [0.0, 0.0, 5.0] + [0.0] * 13
+            else:
+                vec = [0.0, 0.0, 0.0, 1.0] + [0.0] * 12
+            data.append({"index": idx, "embedding": vec})
+        return {"data": data}
+
+    online = OpenAICompatibleEmbedder.from_file(cfg_path, transport=fake_transport)
+    vecs = online.embed(["signal handling", "packaging config", "signal shutdown"], query=True)
+    assert len(vecs) == 3 and len(calls) == 2
+    assert calls[0][1]["input"] == ["q: signal handling", "q: packaging config"]
+    assert online.dimension == 16
+    v0 = struct.unpack("<16f", vecs[0])
+    assert abs(v0[0] - 0.6) < 1e-5 and abs(v0[1] - 0.8) < 1e-5
+
+    # 2. LocalOnnxEmbedder auto-detects Qwen3-Embedding config without loading weights.
+    qdir = tmp_path / "qwen3-embedding-0.6b-onnx"
+    qdir.mkdir()
+    (qdir / "config.json").write_text(
+        json.dumps({"model_type": "qwen3", "hidden_size": 1024, "eos_token_id": 151643}),
+        encoding="utf-8",
+    )
+    (qdir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    (qdir / "model.onnx").write_bytes(b"fake-onnx")
+    local = LocalOnnxEmbedder(qdir)
+    assert local.config.pooling == "last_token"
+    assert local.config.append_eos is True
+    assert local.dimension == 1024
+
+    # 3. vector_min_score blocks off-topic recall; updater builds on task_type mismatch and skips off-topic adjust.
+    db_path = tmp_path / "gating.sqlite3"
+    with MemoryStore(db_path) as store:
+        pkg = MemoryEntry(
+            memory_id="mem_pkg",
+            scope="global",
+            task_type="exception",
+            title="Diagnose build config dependency bottleneck",
+            key_facts=["packaging config"],
+            script=["Check build config."],
+        )
+        store.save_entry(pkg, fact_vectors=online.embed(pkg.key_facts), embedder_id=online.identity)
+        retriever = MemoryRetriever(store, embedder=online)
+        cfg = MemoryConfig(mode="proceduralization", scope="global", top_k=2)
+        assert cfg.max_anti_patterns == 3
+        assert cfg.vector_min_score == 0.45
+
+        # Orthogonal topic ("signal handling") gets avefact=0.0 -> blocked cleanly (0 recalled!).
+        recalled, _ = retriever.retrieve("How does signal handling work?", repo_key=None, config=cfg)
+        assert recalled == []
+
+        # Anti-collapse: even if recalled top_score >= 0.72, different task_type still builds a new entry.
+        updater = MemoryUpdater(store, embedder=online)
+        traj = TurnTrajectory(
+            session_id="s-grow",
+            turn_id="t-grow",
+            repo_key="github.com/org/repo",
+            snapshot_id="snap",
+            commit="a" * 40,
+            question="How does signal handling propagate across layers?",
+            model_id="m1",
+            recalled_memories=[{"memory_id": "mem_pkg", "score": 0.78}],
+            steps=[
+                ToolStepSummary(
+                    call_id="c1",
+                    name="explore_behavior",
+                    arguments={"question": "signal"},
+                    ok=True,
+                    evidence_ids=["E1"],
+                    hit_count=1,
+                )
+            ],
+            execution_status="SUCCEEDED",
+            answer_status="answered",
+            citation_validation="complete",
+            cited_evidence_ids=["E1"],
+            tool_calls=1,
+            task_type="cross_layer",
+        )
+        out = updater.process_trajectory(
+            traj, config=MemoryConfig(mode="proceduralization", scope="global", update="adjustment")
+        )
+        assert any(a.get("action") == "add" for a in out["actions"])
+
+        # Off-topic friction (recalled score < vector_min_score) must NOT trigger adjust on mem_pkg.
+        traj_friction = traj.model_copy(
+            update={
+                "turn_id": "t-fric",
+                "recalled_memories": [{"memory_id": "mem_pkg", "score": 0.30}],
+                "repair_rounds": 1,
+            }
+        )
+        out_fric = updater.process_trajectory(
+            traj_friction,
+            config=MemoryConfig(mode="proceduralization", scope="global", update="adjustment"),
+        )
+        assert out_fric["actions"] == []

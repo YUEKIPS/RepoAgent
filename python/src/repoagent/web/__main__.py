@@ -44,7 +44,9 @@ def main(argv=None):
     parser.add_argument("--output-dir", type=Path, default=Path("work/web-graph-v3"))
     parser.add_argument("--graph-data", type=Path, help="Optional graph_v3 index/session storage directory")
     parser.add_argument("--model-dir", type=Path, help="Optional LocalE5 ONNX model directory for repo vectors and MemP fallback")
-    parser.add_argument("--memory-model-dir", type=Path, help="Optional LocalE5 ONNX model directory for MemP vector retrieval only")
+    parser.add_argument("--memory-model-dir", type=Path, help="Optional local ONNX embedding model directory for MemP vector retrieval only")
+    parser.add_argument("--memory-embed-config", type=Path, help="Optional JSON config for an online OpenAI-compatible embedding endpoint for MemP")
+    parser.add_argument("--memory-embed-env-file", type=Path, help="Optional local credential file for --memory-embed-config")
     parser.add_argument("--enriched", action="store_true", help="Use enriched graph vector chunks")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--mock-script", type=Path)
@@ -163,6 +165,8 @@ def main(argv=None):
             graph_data_dir=args.graph_data,
             model_dir=args.model_dir,
             memory_model_dir=args.memory_model_dir,
+            memory_embed_config=args.memory_embed_config,
+            memory_embed_env_file=args.memory_embed_env_file or args.env_file,
             enriched=args.enriched,
             memory_config=mem_config,
             memory_db=args.memory_db,

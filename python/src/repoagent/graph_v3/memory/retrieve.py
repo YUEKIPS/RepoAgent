@@ -263,7 +263,12 @@ class MemoryRetriever:
             if entry.stats.hits >= 2:
                 quality_adj = 0.04 * (entry.stats.success_rate - entry.stats.effective_fail_rate)
             final = max(0.0, min(1.0, base + type_bonus + repo_bonus + quality_adj))
-            if final >= config.min_score:
+            if avefact is not None:
+                if avefact >= config.vector_min_score and final >= max(
+                    config.min_score, config.vector_min_score
+                ):
+                    scored.append((final, avefact, bm25, entry))
+            elif final >= config.min_score:
                 scored.append((final, avefact, bm25, entry))
 
         scored.sort(key=lambda item: (-item[0], -item[3].stats.success_rate, item[3].memory_id))

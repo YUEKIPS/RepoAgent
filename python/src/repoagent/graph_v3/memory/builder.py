@@ -42,9 +42,9 @@ BUILD_SYSTEM = (
     "- read_lines(ranges=[...]): batch multiple known target ranges (up to 8 per call) to obtain citable evidence IDs. "
     "Requirements (write ALL output text strictly in concise English): "
     "1) script: 3-6 concise steps stating optimal tool order, key branch/default/exception verification checks, and an explicit stop condition (skip docs/changelog for non-doc questions); "
-    "2) key_facts: 3-6 concise English retrieval phrases capturing task type, mechanism, and target (no repo names or stopwords); "
+    "2) key_facts: 3-6 concise English retrieval phrases capturing reusable cross-repo software architecture archetypes (e.g., layered dispatch/middleware pipeline, config/flag precedence, inheritance/lifecycle cleanup, packaging/build metadata), NOT narrow single-question surface shells, repo names, or stopwords; "
     "3) trajectory_exemplar: 1-5 minimal optimal tool steps (merge serial read_lines into batched calls, scope find_text); "
-    "4) Strict abstraction for global scope: NEVER keep repository names, file paths, line numbers, symbol_ids, evidence IDs, OR repo-specific class/method/function/parameter/config identifier names (e.g., replace concrete names with <target_class>, <target_method>, <flag_param>, <config_key>, <module_dir>; keep only standard language/stdlib/protocol terms and the 6 tool names). "
+    "4) Strict abstraction for global scope: generalize title and key_facts to cross-repo task archetypes and NEVER keep repository names, file paths, line numbers, symbol_ids, evidence IDs, OR repo-specific class/method/function/parameter/config identifier names (e.g., replace concrete names with <target_class>, <target_method>, <flag_param>, <config_key>, <module_dir>; keep only standard language/stdlib/protocol terms and the 6 tool names). "
     'Return JSON only: {"title":"...","task_type":"location|flow|exception|cross_layer|unanswerable|general",'
     '"key_facts":["..."],"script":["..."],'
     '"trajectory_exemplar":[{"step":1,"tool":"...","args_template":{},"goal":"..."}]}'

@@ -102,6 +102,8 @@ class ChatService:
         graph_data_dir=None,
         model_dir=None,
         memory_model_dir=None,
+        memory_embed_config=None,
+        memory_embed_env_file=None,
         enriched=False,
         memory_config: MemoryConfig | None = None,
         memory_db=None,
@@ -126,6 +128,12 @@ class ChatService:
         self.model_dir = Path(model_dir).resolve() if model_dir is not None else None
         self.memory_model_dir = (
             Path(memory_model_dir).resolve() if memory_model_dir is not None else None
+        )
+        self.memory_embed_config = (
+            Path(memory_embed_config).resolve() if memory_embed_config is not None else None
+        )
+        self.memory_embed_env_file = (
+            Path(memory_embed_env_file).resolve() if memory_embed_env_file is not None else None
         )
         self.enriched = bool(enriched)
         self.memory_config = memory_config or MemoryConfig()
@@ -697,6 +705,8 @@ class ChatService:
                 on_progress=progress,
                 model_dir=self.model_dir,
                 memory_model_dir=self.memory_model_dir,
+                memory_embed_config=self.memory_embed_config,
+                memory_embed_env_file=self.memory_embed_env_file,
                 enriched=self.enriched,
                 memory_config=self.memory_config,
                 memory_db=self.memory_db,

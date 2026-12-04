@@ -27,6 +27,7 @@ class MemoryConfig(BaseModel):
     scope: MemoryScope = "layered"
     top_k: int = Field(default=3, ge=0, le=20)
     min_score: float = Field(default=0.18, ge=0.0, le=1.0)
+    vector_min_score: float = Field(default=0.45, ge=0.0, le=1.0)
     update: UpdateMode = "off"
     use_judge: bool = False
     use_llm_keywords: bool = False
@@ -34,7 +35,7 @@ class MemoryConfig(BaseModel):
     dedup_threshold: float = Field(default=0.88, ge=0.5, le=1.0)
     prune_min_hits: int = Field(default=5, ge=1)
     prune_max_fail_rate: float = Field(default=0.6, gt=0.0, le=1.0)
-    max_anti_patterns: int = Field(default=5, ge=1, le=12)
+    max_anti_patterns: int = Field(default=3, ge=1, le=12)
 
 
 class TrajectoryStep(BaseModel):

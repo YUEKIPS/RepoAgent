@@ -10,6 +10,14 @@ from .desensitize import (
     infer_task_type,
     normalize_repo_key,
 )
+from .embedder import (
+    LocalOnnxEmbedder,
+    LocalOnnxEmbedderConfig,
+    MemoryEmbedder,
+    OnlineEmbedderConfig,
+    OpenAICompatibleEmbedder,
+    resolve_memory_embedder,
+)
 from .judge import MemoryJudge
 from .llm import AdapterMemoryLLM, MemoryLLM, ScriptedMemoryLLM
 from .models import (
@@ -47,8 +55,11 @@ __all__ = [
     "EntryScope",
     "EntryStatus",
     "JudgeVerdict",
+    "LocalOnnxEmbedder",
+    "LocalOnnxEmbedderConfig",
     "MemoryBuilder",
     "MemoryConfig",
+    "MemoryEmbedder",
     "MemoryEntry",
     "MemoryJudge",
     "MemoryLLM",
@@ -58,6 +69,8 @@ __all__ = [
     "MemoryStats",
     "MemoryStore",
     "MemoryUpdater",
+    "OnlineEmbedderConfig",
+    "OpenAICompatibleEmbedder",
     "ProceduralMemoryService",
     "QualityGrade",
     "RecalledMemory",
@@ -84,6 +97,7 @@ __all__ = [
     "load_training_questions",
     "normalize_repo_key",
     "pack_prompt_entries",
+    "resolve_memory_embedder",
     "resolve_target_scopes",
     "run_training_batch",
     "should_deprecate",

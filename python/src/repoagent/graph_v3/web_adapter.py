@@ -250,22 +250,31 @@ def run_graph_web_turn(
     on_progress=None,
     model_dir: Path | None = None,
     memory_model_dir: Path | None = None,
+    memory_embed_config: Path | None = None,
+    memory_embed_env_file: Path | None = None,
     enriched: bool = False,
     memory_config: MemoryConfig | None = None,
     memory_db: Path | None = None,
     memory_llm=None,
 ) -> dict:
     """Execute one Web conversation turn via graph_v3 (with optional MemP)."""
+    from .memory import resolve_memory_embedder
+
     effective_limits = limits
     if mode == "baseline":
         effective_limits = limits.model_copy(update={"max_tool_calls": 0})
 
     embedder = LocalE5(model_dir) if model_dir is not None else None
-    if memory_model_dir is not None:
+    if memory_embed_config is not None:
+        memory_embedder = resolve_memory_embedder(
+            embed_config=memory_embed_config,
+            embed_env_file=memory_embed_env_file,
+        )
+    elif memory_model_dir is not None:
         memory_embedder = (
             embedder
             if (embedder is not None and model_dir is not None and memory_model_dir.resolve() == model_dir.resolve())
-            else LocalE5(memory_model_dir)
+            else resolve_memory_embedder(model_dir=memory_model_dir)
         )
     else:
         memory_embedder = embedder

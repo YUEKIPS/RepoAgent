@@ -22,7 +22,9 @@ ADJUST_SYSTEM = (
     "skipping explore_behavior or find_definitions->query_relations static graph traversal, browsing docs/changelog on non-doc tasks, "
     "misaligned read_lines ranges, missing/unknown evidence IDs, or repair rounds). "
     "First perform strict Credit Assignment: select ONLY the responsible memory_id(s) that genuinely contributed to this failure/friction; "
-    "do NOT modify innocent memories. Then output a concise revised ENGLISH script and ONE concrete, tool/argument-level anti_pattern (no vague platitudes). "
+    "do NOT modify innocent or off-topic memories. Then output a concise revised ENGLISH script and ONE concrete, tool/argument-level anti_pattern (no vague platitudes). "
+    "NEVER write rigid call-count caps (such as 'at most 1 find_text' or 'cap at 2 find_definitions rounds') that risk premature stopping or incomplete answers; "
+    "instead prescribe scoping by path/language, batching read_lines, verifying exact definition line anchors before citing, and switching tools after an empty hit. "
     "Strict abstraction for global memories: NEVER include repository names, file paths, line numbers, symbol_ids, evidence IDs, "
     "OR repo-specific class/method/function/parameter names (replace concrete names with <target_class>, <target_method>, <flag_param>, <module_dir>). "
     'Return JSON only (write ALL text strictly in concise English): {"revisions":[{"memory_id":"...","reason":"...","script":["..."],'
@@ -209,10 +211,15 @@ class MemoryUpdater:
                 (float(item.get("score", 0.0)) for item in trajectory.recalled_memories),
                 default=0.0,
             )
+            top_recalled_entry = updated_recalled[0] if updated_recalled else None
+            same_task_type = (
+                top_recalled_entry is not None
+                and top_recalled_entry.task_type == trajectory.task_type
+            )
             # D-11: skip unanswerable unless confirmed by judge or explicit offline audit.
             if trajectory.answer_status == "insufficient_evidence" and not build_unanswerable:
                 actions.append({"action": "skip_unconfirmed_unanswerable"})
-            elif not recalled_entries or top_score < 0.72:
+            elif not recalled_entries or top_score < 0.72 or not same_task_type:
                 built = self.builder.build_and_upsert(
                     trajectory,
                     config=config,
@@ -232,7 +239,20 @@ class MemoryUpdater:
             and recalled_entries
             and effective_grade in {"FAIL", "PASS_WITH_FRICTION"}
         ):
-            active_recalled = [e for e in updated_recalled if e.status == "active"]
+            score_by_id = {
+                str(item.get("memory_id")): float(item["score"])
+                for item in trajectory.recalled_memories
+                if isinstance(item, dict) and item.get("memory_id") and "score" in item
+            }
+            active_recalled = [
+                e
+                for e in updated_recalled
+                if e.status == "active"
+                and (
+                    e.memory_id not in score_by_id
+                    or score_by_id[e.memory_id] >= config.vector_min_score
+                )
+            ]
             if active_recalled:
                 adjusted = self._adjust_recalled(
                     active_recalled,
