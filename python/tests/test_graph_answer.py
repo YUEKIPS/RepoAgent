@@ -484,3 +484,27 @@ def test_windows_loopback_fails_before_asyncio(monkeypatch):
     with pytest.raises(ModelServiceError) as error:
         require_windows_loopback()
     assert error.value.code == "local_loopback_unavailable"
+
+
+def test_decode_response_json_recovers_invalid_backslash_escapes():
+    from repoagent.models.response_json import decode_response_json
+
+    # 1. Valid JSON passes untouched with recovery=None.
+    parsed, kind = decode_response_json('{"ok": "line1\\n\\u0041\\\\d"}', recover_controls=True)
+    assert parsed == {"ok": "line1\nA\\d"} and kind is None
+
+    # 2. Invalid regex/path backslash escapes inside JSON string are deterministically recovered.
+    bad_regex = r'{"markdown": "Regex matches \d+\.\s+\w+ and path C:\users\app\pkg\nnext"}'
+    parsed_esc, kind_esc = decode_response_json(bad_regex, recover_controls=True)
+    assert kind_esc == "json_string_escapes"
+    assert parsed_esc["markdown"] == "Regex matches \\d+\\.\\s+\\w+ and path C:\\users\\app\\pkg\nnext"
+
+    # 3. Raw control characters inside strings still recover cleanly.
+    parsed_ctrl, kind_ctrl = decode_response_json('{"markdown": "a\nb"}', recover_controls=True)
+    assert parsed_ctrl == {"markdown": "a\nb"} and kind_ctrl == "json_string_control_characters"
+
+    # 4. Truncated JSON or structural syntax errors MUST still raise JSONDecodeError.
+    with pytest.raises(json.JSONDecodeError):
+        decode_response_json(r'{"markdown": "unterminated \d+', recover_controls=True)
+    with pytest.raises(json.JSONDecodeError):
+        decode_response_json('{"markdown": "unescaped "quote" here"}', recover_controls=True)

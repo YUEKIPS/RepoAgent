@@ -4,6 +4,73 @@ import re
 
 MAX_RECOVERY_CHARS = 2_000_000
 _FENCE = re.compile(r"\s*```(?:json)?\s*\n(.*)\n```\s*", re.DOTALL)
+_VALID_ESCAPES = {'"', "\\", "/", "b", "f", "n", "r", "t"}
+_HEX_DIGITS = set("0123456789abcdefABCDEF")
+
+
+def _recover_string_escapes_and_controls(raw: str, error: json.JSONDecodeError) -> tuple[str, str]:
+    """Safely escape literal LF/CR/TAB and invalid backslash escapes inside JSON strings only."""
+    output: list[str] = []
+    inside = False
+    fixed_controls = False
+    fixed_escapes = False
+    idx = 0
+    length = len(raw)
+
+    while idx < length:
+        char = raw[idx]
+        if not inside:
+            if char == '"':
+                inside = True
+            output.append(char)
+            idx += 1
+            continue
+
+        if char == '"':
+            inside = False
+            output.append(char)
+            idx += 1
+            continue
+
+        if char == "\\":
+            if idx + 1 >= length:
+                raise error
+            nxt = raw[idx + 1]
+            if nxt in _VALID_ESCAPES:
+                output.append("\\")
+                output.append(nxt)
+                idx += 2
+                continue
+            if (
+                nxt == "u"
+                and idx + 5 < length
+                and all(ch in _HEX_DIGITS for ch in raw[idx + 2 : idx + 6])
+            ):
+                output.append(raw[idx : idx + 6])
+                idx += 6
+                continue
+            # Invalid JSON escape inside a string literal (e.g. regex \d, \s, \w, \. or path \p).
+            output.append("\\\\")
+            fixed_escapes = True
+            idx += 1
+            continue
+
+        if ord(char) < 32:
+            replacement = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(char)
+            if replacement is None:
+                raise error
+            output.append(replacement)
+            fixed_controls = True
+            idx += 1
+            continue
+
+        output.append(char)
+        idx += 1
+
+    if inside or not (fixed_controls or fixed_escapes):
+        raise error
+    kind = "json_string_escapes" if fixed_escapes else "json_string_control_characters"
+    return "".join(output), kind
 
 
 def encode_json(value) -> str:
@@ -30,37 +97,24 @@ def decode_response_json(content, *, recover_controls=False):
         return json.loads(value, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
 
     try:
-        return load(raw), False
+        return load(raw), None
     except json.JSONDecodeError as error:
-        if (not recover_controls or len(raw) > MAX_RECOVERY_CHARS
-                or not error.msg.startswith("Invalid control character")
-                or error.pos >= len(raw) or raw[error.pos] not in "\n\r\t"):
+        recoverable_control = (
+            error.msg.startswith("Invalid control character")
+            and error.pos < len(raw)
+            and raw[error.pos] in "\n\r\t"
+        )
+        recoverable_escape = error.msg.startswith(
+            ("Invalid \\escape", "Invalid \\uXXXX escape")
+        )
+        if (
+            not recover_controls
+            or len(raw) > MAX_RECOVERY_CHARS
+            or not (recoverable_control or recoverable_escape)
+        ):
             raise
-        # Escape only literal LF/CR/TAB *inside* JSON strings. Existing escapes
-        # remain unchanged; truncated strings/objects and all other errors fail.
-        output = []
-        inside = escaped = changed = False
-        for char in raw:
-            if escaped:
-                output.append(char)
-                escaped = False
-            elif char == "\\" and inside:
-                output.append(char)
-                escaped = True
-            elif char == '"':
-                inside = not inside
-                output.append(char)
-            elif inside and ord(char) < 32:
-                replacement = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(char)
-                if replacement is None:
-                    raise error
-                output.append(replacement)
-                changed = True
-            else:
-                output.append(char)
-        if inside or escaped or not changed:
-            raise error
-        return load("".join(output)), True
+        recovered, kind = _recover_string_escapes_and_controls(raw, error)
+        return load(recovered), kind
 
 
 def syntax_diagnostic(error):

@@ -138,6 +138,7 @@ FORMAT_INSTRUCTION = (
     "上一条回复无法解析为规定的 JSON。请根据原问题、已读源码和当前要求重新提交一个完整的 "
     "JSON 对象，包括 answer_status、paragraphs 和 limitations。"
     "每段填写 paragraph_id、markdown 和当前可引用的 evidence_ids。有局部修复要求时沿用其段落规则。"
+    "注意 JSON 转义：正则与路径中的反斜杠请双写为 \\\\，字符串内双引号请转义为 \\\"。"
 )
 
 

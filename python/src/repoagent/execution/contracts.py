@@ -572,7 +572,7 @@ class ModelCallRecord(StrictModel):
     usage_status: Literal["reported", "unknown", "not_sent", "duplicate"] | None = None
     finish_reason: str | None = None
     response_shape: Literal["plan_object", "answer_object", "summary_object", "citation_patch_object", "review_object"] | None = None
-    response_recovery: Literal["json_string_control_characters"] | None = None
+    response_recovery: Literal["json_string_control_characters", "json_string_escapes"] | None = None
     validation_stage: Literal["json_syntax", "schema"] | None = None
     error_code: str | None = None
     # 仅安全的异常类别，不保存异常文字、代理地址、请求头或凭据。

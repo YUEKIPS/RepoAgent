@@ -139,12 +139,12 @@ def decode_chat_completion(result, request, record, config, native_thinking):
             )
         if choice.finish_reason != "stop" or not message.content:
             raise ModelServiceError(code="empty_model_response")
-        raw, normalized = decode_response_json(
+        raw, recovery_kind = decode_response_json(
             message.content,
             recover_controls=True,
         )
-        if normalized:
-            record.response_recovery = "json_string_control_characters"
+        if recovery_kind:
+            record.response_recovery = recovery_kind
         response = ModelResponse(
             kind="paragraph_answer",
             paragraph_answer=ParagraphAnswer.model_validate(raw),
