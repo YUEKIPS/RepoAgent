@@ -56,7 +56,9 @@ def grade_trajectory(trajectory: TurnTrajectory) -> tuple[QualityGrade, list[str
         reasons.append("partial_citations")
     if trajectory.repair_rounds > 0:
         reasons.append(f"repair_rounds:{trajectory.repair_rounds}")
-    if trajectory.format_retries > 0:
+    if trajectory.format_retries >= 2 or (
+        trajectory.format_retries > 0 and trajectory.citation_validation != "complete"
+    ):
         reasons.append(f"format_retries:{trajectory.format_retries}")
     if trajectory.tool_calls == 0:
         reasons.append("no_tool_evidence")
@@ -292,6 +294,24 @@ class MemoryUpdater:
                     dry_run=dry_run,
                 )
                 actions.extend(adjusted)
+        elif (
+            effective_grade == "PASS_WITH_FRICTION"
+            and not recalled_entries
+            and trajectory.citation_validation == "complete"
+            and trajectory.answer_status != "insufficient_evidence"
+            and isinstance(trajectory.evidence_feedback, dict)
+            and float(trajectory.evidence_feedback.get("trace_score", 0.0)) >= 65.0
+            and float(trajectory.evidence_feedback.get("primary_hit_rate", 0.0)) >= 0.75
+            and float(trajectory.evidence_feedback.get("weighted_recall_read", 0.0)) >= 0.65
+        ):
+            # Unseen archetype with strong verified evidence coverage: compact_trajectory()
+            # strips uncited detours so we preserve high-value archetypes rather than discarding them.
+            built = self.builder.build_and_upsert(
+                trajectory,
+                config=config,
+                dry_run=dry_run,
+            )
+            actions.extend(built)
         else:
             actions.append({"action": "validation_rejected", "grade": effective_grade})
 

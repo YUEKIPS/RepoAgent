@@ -1752,3 +1752,34 @@ def test_evidence_guided_memp_update_and_second_entry_gate(tmp_path, prepared_gr
     assert "missed_core_evidence" in item0["update"]["evidence_feedback"]["diagnosis"]
     with MemoryStore(mem_db) as check_store:
         assert check_store.list_entries(scope="global", status="active") == []
+
+    # 5. Single recovered format_retry does not block clean trajectory; high-Trace unseen friction still builds via compaction.
+    clean_fmt1 = clean.model_copy(update={"format_retries": 1, "evidence_feedback": fb_clean})
+    g_fmt1, r_fmt1 = grade_trajectory(clean_fmt1)
+    assert g_fmt1 == "PASS_HIGH_QUALITY" and r_fmt1 == []
+
+    high_ev_friction = clean.model_copy(
+        update={
+            "turn_id": "t-ev-hi-fric",
+            "tool_calls": 20,
+            "max_tool_calls": 20,
+            "evidence_feedback": {
+                "weighted_recall_read": 0.95,
+                "primary_hit_rate": 1.0,
+                "evidence_precision_read": 0.35,
+                "file_precision": 0.5,
+                "ttfh": 3,
+                "wasted_call_rate": 0.1,
+                "trace_score": 75.0,
+                "diagnosis": [],
+            },
+        }
+    )
+    with MemoryStore(tmp_path / "hi_fric.sqlite3") as hf_store:
+        hf_updater = MemoryUpdater(hf_store, embedder=FakeEmbedder())
+        hf_out = hf_updater.process_trajectory(
+            high_ev_friction,
+            config=MemoryConfig(mode="proceduralization", scope="global", update="adjustment"),
+        )
+        assert hf_out["grade"] == "PASS_WITH_FRICTION"
+        assert any(a.get("action") == "add" for a in hf_out["actions"])

@@ -190,7 +190,7 @@ def evaluate_trajectory_evidence(
     diagnosis: list[str] = []
     if primary_hit_rate < 0.65 or r_read < 0.50:
         diagnosis.append("missed_core_evidence")
-    if p_read < 0.18 and p_file < 0.35:
+    if p_read < 0.18 and p_file < 0.35 and trace_score < 70.0:
         diagnosis.append("low_evidence_precision")
     if ttfh is None or ttfh > 7:
         diagnosis.append("slow_core_discovery")
