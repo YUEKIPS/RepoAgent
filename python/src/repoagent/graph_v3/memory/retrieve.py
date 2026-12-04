@@ -252,7 +252,7 @@ class MemoryRetriever:
                 else 0.0
             )
             repo_bonus = (
-                0.05
+                0.08
                 if config.scope == "layered"
                 and entry.scope == "repo"
                 and repo_key

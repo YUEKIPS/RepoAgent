@@ -44,7 +44,8 @@ BUILD_SYSTEM = (
     "1) script: 3-6 concise steps stating optimal tool order, key branch/default/exception verification checks, and an explicit stop condition (skip docs/changelog for non-doc questions); "
     "2) key_facts: 3-6 concise English retrieval phrases capturing reusable cross-repo software architecture archetypes (e.g., layered dispatch/middleware pipeline, config/flag precedence, inheritance/lifecycle cleanup, packaging/build metadata), NOT narrow single-question surface shells, repo names, or stopwords; "
     "3) trajectory_exemplar: 1-5 minimal optimal tool steps (merge serial read_lines into batched calls, scope find_text); "
-    "4) Strict abstraction for global scope: generalize title and key_facts to cross-repo task archetypes and NEVER keep repository names, file paths, line numbers, symbol_ids, evidence IDs, OR repo-specific class/method/function/parameter/config identifier names (e.g., replace concrete names with <target_class>, <target_method>, <flag_param>, <config_key>, <module_dir>; keep only standard language/stdlib/protocol terms and the 6 tool names). "
+    "4) Strict abstraction when target_scope=='global': generalize title and key_facts to cross-repo task archetypes and NEVER keep repository names, file paths, line numbers, symbol_ids, evidence IDs, OR repo-specific class/method/function/parameter/config identifier names (replace concrete names with <target_class>, <target_method>, <flag_param>, <config_key>, <module_dir>; keep only standard language/stdlib/protocol terms and the 6 tool names); "
+    "5) Concrete repo landmarks when target_scope=='repo': DO preserve verified relative file paths (e.g., pkg/sub/file.py), module directories, and key class/function/config symbol names in title, key_facts, script, and trajectory_exemplar so future questions on the same repo jump straight to the right subsystem (still NEVER include line numbers, 64-hex symbol_ids, or E# evidence IDs). "
     'Return JSON only: {"title":"...","task_type":"location|flow|exception|cross_layer|unanswerable|general",'
     '"key_facts":["..."],"script":["..."],'
     '"trajectory_exemplar":[{"step":1,"tool":"...","args_template":{},"goal":"..."}]}'
@@ -307,6 +308,16 @@ class MemoryBuilder:
             ],
             "tool_calls_total": trajectory.tool_calls,
         }
+        if entry_scope == "repo":
+            cited_files = sorted(
+                {
+                    str(item["path"])
+                    for item in trajectory.cited_snippets
+                    if isinstance(item, dict) and item.get("path")
+                }
+            )
+            if cited_files:
+                payload["cited_files"] = cited_files[:12]
         try:
             raw = self.llm.complete_json(
                 BUILD_SYSTEM,
@@ -479,10 +490,16 @@ class MemoryBuilder:
         *,
         config: MemoryConfig,
         task_type_override: TaskType | None = None,
+        target_scopes_override: list[EntryScope] | None = None,
         dry_run: bool = False,
     ) -> list[dict]:
         outcomes = []
-        for entry_scope in resolve_target_scopes(trajectory, config.scope):
+        scopes = (
+            list(target_scopes_override)
+            if target_scopes_override is not None
+            else resolve_target_scopes(trajectory, config.scope)
+        )
+        for entry_scope in scopes:
             entry = self.distill(
                 trajectory,
                 entry_scope=entry_scope,

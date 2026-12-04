@@ -270,6 +270,15 @@ def desensitize_text(
     return " ".join(result.split())
 
 
+def normalize_repo_path(path: str) -> str:
+    """Keep a clean relative repo path for repo-scoped memories without line anchors or traversal."""
+    cleaned = (path or "").replace("\\", "/").strip().lstrip("/")
+    cleaned = LINE_RANGE_RE.sub("", cleaned).strip()
+    if not cleaned or ".." in cleaned.split("/"):
+        return "<source_file>"
+    return cleaned[:160]
+
+
 def desensitize_arguments(
     tool_name: str, arguments: dict, *, scope: EntryScope
 ) -> dict:
@@ -277,7 +286,7 @@ def desensitize_arguments(
     if tool_name == "list_files":
         out = {}
         if args.get("path"):
-            out["path"] = "<module_dir>" if scope == "global" else top_directory(str(args["path"]))
+            out["path"] = "<module_dir>" if scope == "global" else normalize_repo_path(str(args["path"]))
         if args.get("pattern"):
             out["pattern"] = "<path_pattern>" if scope == "global" else str(args["pattern"])
         if args.get("language"):
@@ -293,7 +302,7 @@ def desensitize_arguments(
             else desensitize_text(str(args.get("text", "")), scope="repo")[:48] or "<literal_text>"
         }
         if args.get("path"):
-            out["path"] = "<module_dir>" if scope == "global" else top_directory(str(args["path"]))
+            out["path"] = "<module_dir>" if scope == "global" else normalize_repo_path(str(args["path"]))
         if args.get("language"):
             out["language"] = str(args["language"])
         return out
@@ -301,9 +310,13 @@ def desensitize_arguments(
     if tool_name == "find_definitions":
         out = {}
         if args.get("name"):
-            out["name"] = "<target_symbol>" if scope == "global" else "<repo_symbol>"
+            out["name"] = (
+                "<target_symbol>"
+                if scope == "global"
+                else desensitize_text(str(args["name"]), scope="repo")[:64] or "<repo_symbol>"
+            )
         if args.get("path"):
-            out["path"] = "<source_file>" if scope == "global" else top_directory(str(args["path"]))
+            out["path"] = "<source_file>" if scope == "global" else normalize_repo_path(str(args["path"]))
         if args.get("line") is not None:
             out["line"] = "<target_line>"
         return out
@@ -329,7 +342,7 @@ def desensitize_arguments(
             path_val = str(item.get("path", ""))
             templated.append(
                 {
-                    "path": "<source_file>" if scope == "global" else top_directory(path_val),
+                    "path": "<source_file>" if scope == "global" else normalize_repo_path(path_val),
                     "start_line": "<start_line>",
                     "end_line": "<end_line>",
                 }
@@ -347,7 +360,7 @@ def desensitize_arguments(
         if args.get("symbol_ids"):
             out["symbol_ids"] = ["<symbol_id>"]
         if args.get("path"):
-            out["path"] = "<module_dir>" if scope == "global" else top_directory(str(args["path"]))
+            out["path"] = "<module_dir>" if scope == "global" else normalize_repo_path(str(args["path"]))
         return out
 
     cleaned = {}
@@ -423,27 +436,39 @@ def desensitize_entry(
 
 
 def has_repo_specific_structure(trajectory: TurnTrajectory) -> bool:
-    """Detect whether a trajectory navigates multiple repo-specific modules/directories."""
-    dirs = set()
+    """Detect whether a trajectory navigates concrete repo files or module directories."""
+    paths: set[str] = set()
+    module_dirs: set[str] = set()
+
+    def _record(raw_path: str) -> None:
+        cleaned = (raw_path or "").replace("\\", "/").strip("/")
+        if not cleaned:
+            return
+        parts = [p for p in cleaned.split("/") if p]
+        if not parts:
+            return
+        paths.add(cleaned)
+        if "." in parts[-1]:
+            if len(parts) > 1:
+                module_dirs.add("/".join(parts[:-1]))
+        else:
+            module_dirs.add("/".join(parts))
+
     for step in trajectory.steps:
         if not step.ok:
             continue
         args = step.arguments or {}
         if args.get("path"):
-            top = str(args["path"]).replace("\\", "/").strip("/").split("/")[0]
-            if top and "." not in top:
-                dirs.add(top)
+            _record(str(args["path"]))
         for item in args.get("ranges") or []:
             if isinstance(item, dict) and item.get("path"):
-                parts = str(item["path"]).replace("\\", "/").strip("/").split("/")
-                if len(parts) > 1:
-                    dirs.add(parts[0])
+                _record(str(item["path"]))
+        for out_path in step.output_paths or []:
+            _record(str(out_path))
     for snippet in trajectory.cited_snippets:
-        path = str(snippet.get("path", "")).replace("\\", "/").strip("/")
-        parts = path.split("/")
-        if len(parts) > 1:
-            dirs.add(parts[0])
-    return len(dirs) >= 2
+        if isinstance(snippet, dict) and snippet.get("path"):
+            _record(str(snippet["path"]))
+    return bool(module_dirs) or len(paths) >= 1
 
 
 def format_tool_trace(

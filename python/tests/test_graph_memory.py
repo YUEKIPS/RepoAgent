@@ -117,7 +117,7 @@ def test_desensitization_global_vs_repo():
     assert cleaned_r.repo_key == "demo/repo"
     assert sha not in cleaned_r.model_dump_json()
     assert "E1" not in cleaned_r.model_dump_json()
-    assert cleaned_r.trajectory_exemplar[1].args_template["ranges"][0]["path"] == "src/<module_file>"
+    assert cleaned_r.trajectory_exemplar[1].args_template["ranges"][0]["path"] == "src/checkout.py"
 
 
 def test_avefact_hybrid_retrieval_bm25_fallback_and_modes(tmp_path):
@@ -1507,3 +1507,92 @@ def test_full_and_head_tail_diagnostic_trace_budget_gate_and_cli_max_tool_calls(
     ]) == 0
     cli_out = json.loads(capsys.readouterr().out)
     assert cli_out["execution_status"] == "SUCCEEDED"
+
+
+def test_layered_repo_landmarks_single_root_and_scope_split(tmp_path):
+    """Layered mode builds repo memories on single-root Python repos and keeps real repo landmarks."""
+    from repoagent.graph_v3.memory.desensitize import (
+        desensitize_arguments,
+        has_repo_specific_structure,
+    )
+
+    # 1. Single top-level package repo (e.g. docker/transport/..., sanic/worker/...) still triggers repo memory.
+    traj = TurnTrajectory(
+        session_id="s-layered",
+        turn_id="t-layered-1",
+        repo_key="docker--docker-py",
+        snapshot_id="snap-docker",
+        commit="d" * 40,
+        question="How does SSHHTTPAdapter configure its connection pool?",
+        model_id="m1",
+        steps=[
+            ToolStepSummary(
+                call_id="c1",
+                name="find_definitions",
+                arguments={"name": "SSHHTTPAdapter", "path": "docker/transport/sshadapter.py"},
+                ok=True,
+                hit_count=1,
+                output_paths=["docker/transport/sshadapter.py"],
+            ),
+            ToolStepSummary(
+                call_id="c2",
+                name="read_lines",
+                arguments={
+                    "ranges": [
+                        {"path": "docker/transport/sshadapter.py", "start_line": 10, "end_line": 40}
+                    ]
+                },
+                ok=True,
+                hit_count=1,
+                evidence_ids=["E1"],
+                output_paths=["docker/transport/sshadapter.py"],
+            ),
+        ],
+        execution_status="SUCCEEDED",
+        answer_status="answered",
+        citation_validation="complete",
+        cited_evidence_ids=["E1"],
+        cited_snippets=[{"path": "docker/transport/sshadapter.py", "start_line": 10, "end_line": 40}],
+        tool_calls=2,
+        max_tool_calls=20,
+        task_type="flow",
+    )
+    assert has_repo_specific_structure(traj) is True
+
+    # 2. repo scope preserves concrete relative paths & symbol names while stripping line numbers; global strips both.
+    repo_def_args = desensitize_arguments("find_definitions", {"name": "SSHHTTPAdapter", "path": "docker/transport/sshadapter.py", "line": 12}, scope="repo")
+    assert repo_def_args == {"name": "SSHHTTPAdapter", "path": "docker/transport/sshadapter.py", "line": "<target_line>"}
+    global_def_args = desensitize_arguments("find_definitions", {"name": "SSHHTTPAdapter", "path": "docker/transport/sshadapter.py", "line": 12}, scope="global")
+    assert global_def_args == {"name": "<target_symbol>", "path": "<source_file>", "line": "<target_line>"}
+
+    # 3. Layered updater builds missing repo memory even when a global memory already strongly matched (>= 0.72).
+    store = MemoryStore(tmp_path / "layered.sqlite3")
+    embedder = FakeEmbedder()
+    try:
+        global_mem = MemoryEntry(
+            memory_id="mem_g_flow",
+            scope="global",
+            task_type="flow",
+            title="Trace adapter initialization flow",
+            key_facts=["trace cross-function call flow and state transitions", "adapter"],
+            script=["Use find_definitions and read_lines"],
+        )
+        store.save_entry(global_mem)
+        traj_with_global_hit = traj.model_copy(
+            update={
+                "recalled_memories": [
+                    {"memory_id": "mem_g_flow", "scope": "global", "score": 0.82}
+                ]
+            }
+        )
+        updater = MemoryUpdater(store, embedder=embedder)
+        cfg = MemoryConfig(mode="proceduralization", scope="layered", update="adjustment")
+        outcome = updater.process_trajectory(traj_with_global_hit, config=cfg)
+        added_scopes = [a.get("scope") for a in outcome["actions"] if a.get("action") == "add"]
+        assert added_scopes == ["repo"]
+        repo_entries = store.list_entries(scope="repo", repo_key="docker--docker-py", status="active")
+        assert len(repo_entries) == 1
+        assert "docker/transport/sshadapter.py" in repo_entries[0].model_dump_json()
+        assert "SSHHTTPAdapter" in repo_entries[0].model_dump_json()
+    finally:
+        store.close()

@@ -2,7 +2,7 @@
 
 import json
 
-from .builder import MemoryBuilder
+from .builder import MemoryBuilder, resolve_target_scopes
 from .desensitize import (
     desensitize_entry,
     extract_trajectory_identifiers,
@@ -29,8 +29,9 @@ ADJUST_SYSTEM = (
     "do NOT modify innocent or off-topic memories. Then output a concise revised ENGLISH script and ONE concrete, tool/argument-level anti_pattern (no vague platitudes). "
     "NEVER write rigid call-count caps (such as 'at most 1 find_text' or 'cap at 2 find_definitions rounds') that risk premature stopping or incomplete answers; "
     "instead prescribe scoping by path/language, batching read_lines, verifying exact definition line anchors before citing, and switching tools after an empty hit. "
-    "Strict abstraction for global memories: NEVER include repository names, file paths, line numbers, symbol_ids, evidence IDs, "
+    "Strict abstraction for scope=='global' memories: NEVER include repository names, file paths, line numbers, symbol_ids, evidence IDs, "
     "OR repo-specific class/method/function/parameter names (replace concrete names with <target_class>, <target_method>, <flag_param>, <module_dir>). "
+    "For scope=='repo' memories, concrete relative file paths and symbol names from this repository may be kept (still NEVER line numbers, symbol_ids, or evidence IDs). "
     'Return JSON only (write ALL text strictly in concise English): {"revisions":[{"memory_id":"...","reason":"...","script":["..."],'
     '"add_anti_pattern":"..."}]}'
 )
@@ -211,23 +212,38 @@ class MemoryUpdater:
 
         # Routing matrix (D-05 / D-09 / D-10 / D-11).
         if effective_grade == "PASS_HIGH_QUALITY":
-            top_score = max(
-                (float(item.get("score", 0.0)) for item in trajectory.recalled_memories),
-                default=0.0,
-            )
-            top_recalled_entry = updated_recalled[0] if updated_recalled else None
-            same_task_type = (
-                top_recalled_entry is not None
-                and top_recalled_entry.task_type == trajectory.task_type
-            )
+            score_by_id = {
+                str(item.get("memory_id")): float(item.get("score", 0.0))
+                for item in trajectory.recalled_memories
+                if isinstance(item, dict) and item.get("memory_id")
+            }
+
+            def _strongly_covered(entry_scope: str) -> bool:
+                for entry in updated_recalled:
+                    if entry.scope != entry_scope:
+                        continue
+                    if entry_scope == "repo" and entry.repo_key != trajectory.repo_key:
+                        continue
+                    if (
+                        entry.task_type == trajectory.task_type
+                        and score_by_id.get(entry.memory_id, 0.0) >= 0.72
+                    ):
+                        return True
+                return False
+
+            desired_scopes = resolve_target_scopes(trajectory, config.scope)
+            missing_scopes = [
+                sc for sc in desired_scopes if not _strongly_covered(sc)
+            ]
             # D-11: skip unanswerable unless confirmed by judge or explicit offline audit.
             if trajectory.answer_status == "insufficient_evidence" and not build_unanswerable:
                 actions.append({"action": "skip_unconfirmed_unanswerable"})
-            elif not recalled_entries or top_score < 0.72 or not same_task_type:
+            elif missing_scopes:
                 built = self.builder.build_and_upsert(
                     trajectory,
                     config=config,
                     task_type_override="unanswerable" if build_unanswerable else None,
+                    target_scopes_override=missing_scopes,
                     dry_run=dry_run,
                 )
                 actions.extend(built)
