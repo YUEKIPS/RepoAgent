@@ -118,7 +118,7 @@ SCHEMAS = {
         ),
     ),
     "explore_behavior": (
-        "Retrieve candidate definitions, 2-hop relations, cited snippets, and related_files from a behavior question.",
+        "Retrieve candidate definitions, 2-hop out + 1-hop in relations, cited snippets, and related_files from a behavior question.",
         object_schema(
             {
                 "question": {"type": "string", "minLength": 1, "maxLength": 2400, "description": "Behavior question (only required)"},

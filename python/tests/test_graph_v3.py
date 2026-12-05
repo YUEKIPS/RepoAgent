@@ -505,3 +505,80 @@ def test_find_text_regex_files_mode_read_lines_batch_and_explore_related(tmp_pat
         projected, groups = project_source(inv, "explore_behavior", payload)
         assert projected["related_files"] == payload["related_files"]
         assert groups
+
+
+def test_batch1_explore_in_hop_vector_keywords_and_wider_window(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.explore import discover
+    from repoagent.graph_v3.index import build
+    from repoagent.graph_v3.session import InvestigationSession
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_b1"
+    (repo / "pkg").mkdir(parents=True)
+    # Long 34-line core function so we verify widened window (>24 lines) captures body lines.
+    body_lines = "\n".join(f"    acc += {i}" for i in range(1, 30))
+    (repo / "pkg" / "core.py").write_text(
+        "class BaseEngine:\n"
+        "    def run_hook(self, value):\n"
+        "        acc = value\n"
+        f"{body_lines}\n"
+        "        if acc > 100:\n"
+        "            return acc\n"
+        "        return 0\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "caller.py").write_text(
+        "from pkg.core import BaseEngine\n\n"
+        "class CustomEngine(BaseEngine):\n"
+        "    def trigger(self):\n"
+        "        return self.run_hook(42)\n",
+        encoding="utf-8",
+    )
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with (
+        closing(Investigation(root, snap)) as inv,
+        closing(InvestigationSession(root, inv, "b1-test")) as session,
+    ):
+        # 1. explore_behavior walks 1-hop 'in' to surface subclass CustomEngine from BaseEngine anchor,
+        # and returns >24 lines for the core window without truncating early.
+        exp = session.call(
+            "explore_behavior",
+            {"question": "BaseEngine", "keywords": ["run_hook"]},
+        )
+        assert exp["ok"], exp
+        res = exp["result"]
+        rel_kinds = {r["kind"] for r in res["relations"]}
+        assert "INHERITS" in rel_kinds
+        all_paths = {w["path"] for w in res["windows"]} | {r["path"] for r in res["related_files"]}
+        assert "pkg/caller.py" in all_paths
+        core_lines = {
+            row["line"]
+            for w in res["windows"]
+            if w["path"] == "pkg/core.py"
+            for row in w["lines"]
+        }
+        assert len(core_lines) > 25 and 33 in core_lines
+
+        # 2. discover() passes keywords together with question into vector search.
+        seen_queries = []
+
+        class StubVector:
+            def search(self, query, scope, limit):
+                seen_queries.append((query, scope, limit))
+                return [], "ready"
+
+        inv.vector = StubVector()
+        discover(inv, "核心钩子如何工作", ["BaseEngine", "run_hook"], "", use_vectors=True)
+        assert seen_queries and "BaseEngine" in seen_queries[0][0] and "run_hook" in seen_queries[0][0]

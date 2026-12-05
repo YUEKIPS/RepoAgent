@@ -34,7 +34,7 @@ BUILD_SYSTEM = (
     "Distill a high-quality repository Q&A trajectory into a reusable ENGLISH Proceduralization "
     "(high-level abstract script + minimal optimal tool skeleton). "
     "Normalize into best-practice tool usage instead of copying detours: "
-    "- explore_behavior(question, keywords?, path?, symbol_ids?): first choice for open mechanism/unknown-entry/cross-file questions; returns candidate definitions, 2-hop relations, cited snippets, and peripheral related_files in one call (no symbol_id required first); "
+    "- explore_behavior(question, keywords?, path?, symbol_ids?): first choice for open mechanism/unknown-entry/cross-file questions; returns candidate definitions, 2-hop out + 1-hop in relations, cited snippets, and peripheral related_files in one call (no symbol_id required first); "
     "- list_files(path?, pattern?, language?, depth?): confirm module layout and narrow directory scope; "
     "- find_definitions(name? | path | path+line): locate symbol definition, file outline (path only), or enclosing declaration (path+line) to obtain symbol_id; "
     "- query_relations(symbol_id, target_id?, direction=in|out, kinds?, max_depth?): immediately after getting symbol_id for callers/callees/inheritance/imports (out=callees/base classes, in=callers/subclasses), trace static graph relations before reading multiple files; "

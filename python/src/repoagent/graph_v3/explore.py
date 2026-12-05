@@ -9,10 +9,13 @@ from .syntax import utf8_boundary
 from .tools import node_item
 
 ANCHORS = re.compile(r"[\w][\w./:-]*", re.UNICODE)
-MAX_BYTES = 24 * 1024
-MAX_LINES = 180
+MAX_BYTES = 28 * 1024
+MAX_LINES = 220
 MAX_FILES = 6
 MAX_RELATED_FILES = 16
+WINDOW_EXACT_SPAN = 36
+WINDOW_RETRIEVED_SPAN = 38
+WINDOW_MAX_STEP_LINES = 38
 
 
 def lexical(inv, query, scope, limit):
@@ -86,11 +89,12 @@ def selected_chunks(inv, word, vector, limit=16):
 
 
 def discover(inv, question, keywords, scope, *, use_vectors=True):
-    word = lexical(inv, " ".join([question, *keywords]), scope, 40)
+    query_text = " ".join(part for part in [question, *keywords] if part)
+    word = lexical(inv, query_text, scope, 40)
     vectors, status = [], "disabled"
     if use_vectors and inv.vector is not None:
         try:
-            vectors, status = inv.vector.search(question, scope, 40)
+            vectors, status = inv.vector.search(query_text, scope, 40)
         except Exception as error:
             status = f"failed:{type(error).__name__}"
     return selected_chunks(inv, word, vectors), {
@@ -143,7 +147,7 @@ def explore(
     )[:10]
     relations, all_ids = [], seed
     if seed and expand:
-        relations, all_ids, _, _, response["truncated"] = inv.walk(
+        out_rels, out_ids, _, _, out_trunc = inv.walk(
             seed,
             ("CALLS", "IMPORTS", "INHERITS"),
             "out",
@@ -151,22 +155,42 @@ def explore(
             node_limit=64,
             edge_limit=128,
         )
+        in_rels, in_ids, _, _, in_trunc = inv.walk(
+            seed,
+            ("CALLS", "INHERITS"),
+            "in",
+            1,
+            node_limit=32,
+            edge_limit=48,
+        )
+        seen_edges = {}
+        for edge in (*out_rels, *in_rels):
+            seen_edges.setdefault(edge["id"], edge)
+        relations = list(seen_edges.values())
+        all_ids = list(dict.fromkeys([*out_ids, *in_ids]))
+        response["truncated"] = bool(out_trunc or in_trunc)
     nodes = {
         node["symbol_id"]: node
         for node in inv.nodes(all_ids)
         if file_scope(node["path"], scope)
     }
+    seed_set = set(seed)
     windows = [
         (
             row["path"],
             row["start_line"],
-            min(row["end_line"], row["start_line"] + 20),
+            min(row["end_line"], row["start_line"] + WINDOW_EXACT_SPAN),
             "exact",
         )
         for row in exact
     ]
     windows += [
-        (row["path"], row["line"], min(row["end_line"], row["line"] + 24), "retrieved")
+        (
+            row["path"],
+            row["line"],
+            min(row["end_line"], row["line"] + WINDOW_RETRIEVED_SPAN),
+            "retrieved",
+        )
         for row in chunks
     ]
     for edge in relations:
@@ -185,10 +209,20 @@ def explore(
             (
                 target["path"],
                 target["start_line"],
-                min(target["start_line"] + 14, target["end_line"]),
+                min(target["start_line"] + 16, target["end_line"]),
                 "related_definition",
             )
         )
+        if edge["source"] not in seed_set:
+            src_node = nodes[edge["source"]]
+            windows.append(
+                (
+                    src_node["path"],
+                    src_node["start_line"],
+                    min(src_node["start_line"] + 16, src_node["end_line"]),
+                    "caller_or_subclass",
+                )
+            )
     for node in exact:
         add_item(response, "anchors", node)
     for row in chunks:
@@ -218,7 +252,7 @@ def explore(
         lines = raw.split(b"\n")
         new_lines = [
             line
-            for line in range(start, min(end, len(lines), start + 24) + 1)
+            for line in range(start, min(end, len(lines), start + WINDOW_MAX_STEP_LINES) + 1)
             if (path, line) not in used_lines
         ][: MAX_LINES - len(used_lines)]
         if not new_lines:

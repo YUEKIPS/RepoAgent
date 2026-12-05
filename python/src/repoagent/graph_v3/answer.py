@@ -66,28 +66,28 @@ INSTRUCTION = (
 
 MODEL_TOOL_DESCRIPTIONS = {
     "list_files": {
-        "functionality": "List snapshot paths and graph coverage by dir, glob, language, or depth.",
-        "use_when": "Checking layout, modules, or narrowing scope.",
+        "functionality": "List paths and graph coverage by dir, glob, language, or depth.",
+        "use_when": "Checking layout or narrowing scope.",
     },
     "find_text": {
         "functionality": "Search literal/regex text (output_mode=files counts or matches) with path/language/case_sensitive.",
         "use_when": "e.g. output_mode=files+regex=true for repo-wide src/tests/docs; matches+path for exact lines.",
     },
     "find_definitions": {
-        "functionality": "Lookup definitions & symbol_id: name, path-only outline, or path+line (no name).",
-        "use_when": "Getting defs/outlines/symbol_ids; for inheritance/callers/deps, call query_relations next.",
+        "functionality": "Lookup defs & symbol_id: name, path outline, or path+line.",
+        "use_when": "Get defs/symbol_ids; for inheritance/callers/deps call query_relations next.",
     },
     "query_relations": {
         "functionality": "Query CALLS/IMPORTS/INHERITS/CONTAINS from symbol_id (out/in, max_depth, target_id).",
-        "use_when": "Trace INHERITS bases/subclasses, callers(in)/callees(out), or target_id path before read_lines.",
+        "use_when": "Trace INHERITS bases/subclasses, callers(in)/callees(out), or target_id path.",
     },
     "read_lines": {
-        "functionality": "Batch-read up to 8 ranges (36 KB total, 16 KB/item) returning evidence IDs and next_cursor.",
+        "functionality": "Batch-read up to 8 ranges (36 KB total, 16 KB/item) -> evidence IDs & next_cursor.",
         "use_when": "Merge located spans into one call; follow next_cursor if truncated.",
     },
     "explore_behavior": {
-        "functionality": "Hybrid retrieval (lexical/vector+anchors+2-hop graph) returning defs, relations, snippets, related_files.",
-        "use_when": "First choice for mechanisms/unknown entries (no symbol_id needed first); check related_files for peripheral modules/tests.",
+        "functionality": "Hybrid search (lexical/vector+anchors+2-hop out/1-hop in) -> defs, relations, snippets, related_files.",
+        "use_when": "First choice for unknown flows (no symbol_id needed first); check related_files for tests/peripheral files.",
     },
 }
 
