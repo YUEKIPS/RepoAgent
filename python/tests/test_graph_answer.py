@@ -433,7 +433,7 @@ def test_graph_id_protocol_with_local_provider_responses(prepared_graph, monkeyp
         notice, = json.loads(wires[-1]["messages"][-1]["content"])["host_control"][
             "previous_failure_summary"
         ]
-        assert "重新提交" in notice["instruction"] and notice["validation_errors"]
+        assert "resubmit" in notice["instruction"].lower() and notice["validation_errors"]
     if failure in {"repeated", "budget"}:
         assert result["execution_status"] == "FAILED"
         assert result["error"] == "invalid_model_response"

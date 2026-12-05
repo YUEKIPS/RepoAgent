@@ -22,8 +22,8 @@ from .store import MemoryStore
 ADJUST_SYSTEM = (
     "You are the failure-reflection and in-place revision engine for RepoAgent graph_v3 Procedural Memory (MemP). "
     "You receive recalled procedural memories, the user question, actual tool trace, and failure/friction reasons "
-    "(common patterns: unscoped repo-wide find_text without path/language, serial single-range read_lines instead of batched reads, "
-    "skipping explore_behavior or find_definitions->query_relations static graph traversal, browsing docs/changelog on non-doc tasks, "
+    "(common patterns: unscoped repo-wide find_text(output_mode='matches') instead of output_mode='files' or path-scoped matches, serial single-range read_lines instead of batched/parallel reads, "
+    "skipping explore_behavior/related_files or find_definitions->query_relations static graph traversal, browsing changelogs on non-doc tasks, "
     "misaligned read_lines ranges, missing/unknown evidence IDs, or repair rounds). "
     "First perform strict Credit Assignment: select ONLY the responsible memory_id(s) that genuinely contributed to this failure/friction; "
     "do NOT modify innocent or off-topic memories. Then output a concise revised ENGLISH script and ONE concrete, tool/argument-level anti_pattern (no vague platitudes). "

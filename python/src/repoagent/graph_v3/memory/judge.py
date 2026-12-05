@@ -13,7 +13,7 @@ JUDGE_SYSTEM = (
     "1) completeness: fully answers the question including key conditions, defaults, and exception branches; "
     "2) groundedness: every claim is genuinely backed by the cited snippets (no fabrication or misaligned line range); "
     "3) efficiency: compact tool trajectory — if total tool_calls > 20, many uncited read_lines occur, "
-    "unscoped repo-wide find_text or serial single-range read_lines inflate rounds, or non-doc questions browse docs/changelog, "
+    "unscoped repo-wide find_text(output_mode='matches') or serial single-range read_lines inflate rounds (repo-wide find_text(output_mode='files') and checking 1-2 core tests/build configs are good practice), or non-doc questions browse changelogs, "
     "score efficiency <= 2 and set verdict to friction so inefficient brute-force traces are not stored as memories. "
     "If answer_status is insufficient_evidence, also judge whether source checks sufficiently confirmed the repo lacks the feature (confirmed_unanswerable). "
     'Return JSON only (write critique in concise English): {"completeness":1-5,"groundedness":1-5,"efficiency":1-5,'

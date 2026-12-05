@@ -1030,9 +1030,12 @@ def test_english_memp_prompts_query_relations_handoff_and_global_symbol_scrubbin
 
     from repoagent.execution.prompt_spec import CITATION_BOUNDARY, STABLE_SYSTEM
     from repoagent.graph_v3.answer import (
+        FORMAT_INSTRUCTION,
         INSTRUCTION,
         LEGACY_INSTRUCTION,
         MODEL_TOOL_DESCRIPTIONS,
+        NO_TOOLS_INSTRUCTION,
+        REPAIR_INSTRUCTION,
     )
     from repoagent.graph_v3.memory.builder import BUILD_SYSTEM, TOOL_GOAL_DEFAULTS
     from repoagent.graph_v3.memory.desensitize import (
@@ -1056,6 +1059,9 @@ def test_english_memp_prompts_query_relations_handoff_and_global_symbol_scrubbin
         STABLE_SYSTEM,
         CITATION_BOUNDARY,
         INSTRUCTION,
+        REPAIR_INSTRUCTION,
+        FORMAT_INSTRUCTION,
+        NO_TOOLS_INSTRUCTION,
         *(v for d in MODEL_TOOL_DESCRIPTIONS.values() for v in d.values()),
         *all_schema_texts,
         BUILD_SYSTEM,
