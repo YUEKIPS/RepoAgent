@@ -12,10 +12,8 @@ from pydantic import Field, model_validator
 
 from repoagent import __version__
 from repoagent.application.recovery import RecoveryCoordinator
-from repoagent.application.runner import TaskRunner
+from repoagent.application.runner import RunOutcome
 from repoagent.application.task_lifecycle import TaskLifecycle
-from repoagent.execution.agent import run_agent
-from repoagent.execution.baseline import run_baseline
 from repoagent.execution.checkpoints import CheckpointStore
 from repoagent.execution.context.history import HistoryPolicy
 from repoagent.execution.contracts import (
@@ -28,8 +26,17 @@ from repoagent.execution.contracts import (
 from repoagent.execution.limits import Limits
 from repoagent.execution.model_session import ModelSession
 from repoagent.execution.usage_store import UsageStore
+from repoagent.graph_v3.memory import AdapterMemoryLLM, MemoryConfig
+from repoagent.graph_v3.web_adapter import (
+    GraphRepoSource,
+    ensure_github_graph_snapshot,
+    prepare_graph_source,
+    read_graph_citation_source,
+    run_graph_web_turn,
+)
 from repoagent.models.base import ModelServiceError
 from repoagent.models.factory import create_adapter
+from repoagent.models.mock import ScriptedModel
 from repoagent.repositories.github import GitHubClient
 from repoagent.repositories.sources import (
     GitHubSource,
@@ -39,9 +46,8 @@ from repoagent.repositories.sources import (
 from repoagent.repositories.store import RepositoryStore
 from repoagent.repositories.text import DECODER_VERSION
 from repoagent.repositories.tools import RepositoryTools
-from repoagent.snapshots.repository import verify_snapshot
 from repoagent.storage import DATA_VERSION
-from repoagent.tools.store import SnapshotTools, read_text_block
+from repoagent.tools.store import read_text_block
 from repoagent.web.conversations import ConversationStore, valid_id
 from repoagent.web.errors import ServiceError
 from repoagent.web.library import LibraryStore, logical_key
@@ -52,7 +58,7 @@ from repoagent.web.streams import StreamBroker
 class ChatInput(StrictModel):
     request_id: str = Field(pattern=r"^[a-f0-9]{32}$")
     repository: str = Field(min_length=1, max_length=80)
-    mode: Literal["agent", "baseline"]
+    mode: Literal["agent", "baseline", "graph_v3"] = "agent"
     model_source: Literal["mock", "live"] | None = None
     question: str = Field(min_length=1, max_length=4000)
     log_text: str | None = Field(default=None, max_length=12000)
@@ -92,6 +98,16 @@ class ChatService:
         snapshots,
         output_dir,
         *,
+        repos=None,
+        graph_data_dir=None,
+        model_dir=None,
+        memory_model_dir=None,
+        memory_embed_config=None,
+        memory_embed_env_file=None,
+        enriched=False,
+        memory_config: MemoryConfig | None = None,
+        memory_db=None,
+        memory_model_snapshot=None,
         model_snapshot=None,
         usage_path=None,
         mock_responses=None,
@@ -99,31 +115,79 @@ class ChatService:
         initial_model_source=None,
         github_client=None,
         repository_store=None,
-        extensions_config=None,
     ):
         if model_snapshot is None and mock_responses is None:
             raise ValueError("Provide live configuration or mock script")
-        from repoagent.tools.extensions import ExtensionBundle, load_extensions
-        self.extensions_config = load_extensions(extensions_config)
-        bundle = ExtensionBundle(self.extensions_config)
-        try:
-            self.extensions_fingerprint = bundle.fingerprint
-        finally:
-            bundle.close()
-        self.snapshots = {
-            name: Path(path).resolve() for name, path in snapshots.items()
-        }
-        self.manifests = {
-            name: verify_snapshot(path) for name, path in self.snapshots.items()
-        }
+        self.extensions_fingerprint = "graph-v3-native"
         self.output_dir = Path(output_dir).resolve()
-        self.model_snapshot = model_snapshot
-        self.mock_responses = deepcopy(mock_responses)
+        self.graph_data_dir = (
+            Path(graph_data_dir).resolve()
+            if graph_data_dir is not None
+            else (self.output_dir / "graph-v3").resolve()
+        )
+        self.model_dir = Path(model_dir).resolve() if model_dir is not None else None
+        self.memory_model_dir = (
+            Path(memory_model_dir).resolve() if memory_model_dir is not None else None
+        )
+        self.memory_embed_config = (
+            Path(memory_embed_config).resolve() if memory_embed_config is not None else None
+        )
+        self.memory_embed_env_file = (
+            Path(memory_embed_env_file).resolve() if memory_embed_env_file is not None else None
+        )
+        self.enriched = bool(enriched)
+        self.memory_config = memory_config or MemoryConfig()
+        self.memory_db = Path(memory_db).resolve() if memory_db is not None else None
+        self.memory_model_snapshot = memory_model_snapshot
+
+        raw_inputs: list[tuple[str, Path | GraphRepoSource, str]] = []
+        for name, item in (snapshots or {}).items():
+            raw_inputs.append((name, item if isinstance(item, GraphRepoSource) else Path(item), "HEAD"))
+        for name, spec in (repos or {}).items():
+            if name in {n for n, _, _ in raw_inputs}:
+                raise ValueError(f"Duplicate repository alias: {name}")
+            if isinstance(spec, tuple):
+                repo_path, ref = spec
+            else:
+                repo_path, ref = spec, "HEAD"
+            raw_inputs.append((name, Path(repo_path), ref))
+
+        self.origin_paths = {
+            name: (item.origin_path if isinstance(item, GraphRepoSource) else item.resolve())
+            for name, item, _ in raw_inputs
+            if (item.origin_path if isinstance(item, GraphRepoSource) else item) is not None
+        }
+        self._outside_snapshots(self.output_dir)
+        self._outside_snapshots(self.graph_data_dir)
         self.usage_path = (
             Path(usage_path).resolve()
             if usage_path
             else self.output_dir / "token-usage.sqlite3"
         )
+        if model_snapshot:
+            self._outside_snapshots(self.usage_path)
+
+        self.snapshots = {}
+        self.manifests = {}
+        self.graph_snapshots: dict[str, str] = {}
+        for name, item, ref in raw_inputs:
+            if isinstance(item, GraphRepoSource):
+                source = item
+            else:
+                source = prepare_graph_source(
+                    self.graph_data_dir,
+                    name,
+                    item,
+                    ref=ref,
+                    model_dir=self.model_dir,
+                    enriched=self.enriched,
+                )
+            self.snapshots[name] = source
+            self.manifests[name] = source.descriptor()
+            self.graph_snapshots[name] = source.snapshot_id
+
+        self.model_snapshot = model_snapshot
+        self.mock_responses = deepcopy(mock_responses)
         self.secrets = tuple(s for s in secrets if s)
         self.lock = threading.Lock()
         self.model_sources = (["mock"] if mock_responses is not None else []) + (
@@ -134,9 +198,7 @@ class ChatService:
         )
         if self.model_source not in self.model_sources:
             raise ValueError("Initial model source is unavailable")
-        self._outside_snapshots(self.output_dir)
         if model_snapshot:
-            self._outside_snapshots(self.usage_path)
             config = model_snapshot.create_config()
             # 先检查密钥/身份/旧账本；构造不会调用外部模型，重启复用同一批次。
             ModelSession(create_adapter(config), UsageStore(self.usage_path))
@@ -286,11 +348,17 @@ class ChatService:
                 )
 
     def _outside_snapshots(self, path):
-        if any(
-            path.resolve().is_relative_to(root) or root.is_relative_to(path.resolve())
-            for root in self.snapshots.values()
+        resolved = path.resolve()
+        roots = [
+            root
+            for root in getattr(self, "origin_paths", {}).values()
             if isinstance(root, Path)
-        ):
+        ] + [
+            root
+            for root in getattr(self, "snapshots", {}).values()
+            if isinstance(root, Path)
+        ]
+        if any(resolved.is_relative_to(root) or root.is_relative_to(resolved) for root in roots):
             raise ValueError("Output and ledger must be separate from snapshots")
 
     def _clean(self, data):
@@ -358,11 +426,18 @@ class ChatService:
             "thinking_options": config.capabilities.selections()
             if config
             else ["default"],
+            "engine": "graph_v3",
+            "memory": {
+                "mode": self.memory_config.mode,
+                "scope": self.memory_config.scope,
+                "top_k": self.memory_config.top_k,
+                "update": self.memory_config.update,
+            },
             "single_turn": False,
             "conversation_schema": "conversation-v3",
             "repository_pool": True,
             "workspace_support": True,
-            "max_workspace_repositories": 8,
+            "max_workspace_repositories": 1,
             "active_task": self.active,
             "history_policy": HistoryPolicy.configuration(),
             "limits": {
@@ -411,6 +486,8 @@ class ChatService:
         names = selection.repositories
         if len(set(names)) != len(names):
             raise ServiceError("invalid_workspace_selection")
+        if len(names) != 1:
+            raise ServiceError("graph_v3_single_repository_only")
         if any(name not in self.manifests for name in names):
             raise ServiceError("unknown_repository")
         binding = Workspace.bind({name: self.manifests[name] for name in names})
@@ -572,48 +649,81 @@ class ChatService:
             )
             return self._clean(deepcopy(job))
 
+    def _resolve_graph_snapshot_id(self, repository: str) -> str:
+        cached = self.graph_snapshots.get(repository)
+        if cached:
+            return cached
+        source = self.snapshots.get(repository)
+        if isinstance(source, GraphRepoSource):
+            self.graph_snapshots[repository] = source.snapshot_id
+            return source.snapshot_id
+        if isinstance(source, GitHubSource):
+            desc = source.descriptor()
+            snapshot_id = ensure_github_graph_snapshot(
+                self.graph_data_dir,
+                desc.source,
+                desc.commit,
+                model_dir=self.model_dir,
+                enriched=self.enriched,
+            )
+            self.graph_snapshots[repository] = snapshot_id
+            return snapshot_id
+        raise ValueError(f"Unsupported repository source for graph_v3: {repository}")
+
     def _run_task(self, command, query, cancelled, progress, saved=None):
-        from repoagent.tools.extensions import ExtensionBundle
-
-        runner = TaskRunner(
-            self.model_snapshot,
-            self.usage_path,
-            self.mock_responses,
-            self.snapshots,
-            {"agent": run_agent, "baseline": run_baseline},
-            adapter_factory=create_adapter,
-        )
-        bundle = ExtensionBundle(self.extensions_config)
+        model = None
         try:
-            if bundle.fingerprint != self.extensions_fingerprint:
-                raise ValueError("Extension catalog changed since server startup")
-            job = self.jobs[command.request_id]
-            with self.conversations.connect() as db:
-                cached = db.execute(
-                    "SELECT revision FROM conversation_summaries WHERE session_id=?",
-                    (command.session_id,),
-                ).fetchone()
-            revision = cached[0] if cached else None
-
-            def save_summary(summary):
-                nonlocal revision
-                self.conversations.save_summary_if_current(summary, command.request_id, revision)
-                revision = summary.revision
-
-            options = dict(
+            if command.model_source == "live":
+                adapter = create_adapter(self.model_snapshot.create_config())
+                if adapter.config.output.tools != "native":
+                    raise ModelServiceError(code="unsupported_model_capability")
+                model = ModelSession(adapter, UsageStore(self.usage_path))
+            else:
+                model = ScriptedModel(
+                    [
+                        ModelServiceError("simulated")
+                        if row == {"error": "service_error"}
+                        else row
+                        for row in self.mock_responses
+                    ]
+                )
+            memory_llm = None
+            if self.memory_model_snapshot is not None:
+                mem_adapter = create_adapter(self.memory_model_snapshot.create_config())
+                memory_llm = AdapterMemoryLLM(mem_adapter)
+            snapshot_id = self._resolve_graph_snapshot_id(command.repository)
+            result = run_graph_web_turn(
                 task_id=command.request_id,
-                checkpoint_sink=lambda body: self.checkpoints.save_boundary(command.request_id, body),
-                stream_sink=lambda data: self.streams.publish(command.request_id, data),
-                extensions=bundle,
-                conversation_session=self.conversations.event_store.load(command.session_id).export() if not saved else saved["conversation_session"],
-                summary_sink=save_summary,
-                deadline_at=job["deadline_at"],
+                graph_root=self.graph_data_dir,
+                snapshot_id=snapshot_id,
+                web_session_id=command.session_id,
+                query=query,
+                model=model,
+                limits=command.limits,
+                mode=command.mode,
+                cancelled=cancelled,
+                on_progress=progress,
+                model_dir=self.model_dir,
+                memory_model_dir=self.memory_model_dir,
+                memory_embed_config=self.memory_embed_config,
+                memory_embed_env_file=self.memory_embed_env_file,
+                enriched=self.enriched,
+                memory_config=self.memory_config,
+                memory_db=self.memory_db,
+                memory_llm=memory_llm,
             )
-            return runner.execute(
-                command, query, cancelled, progress, execution_options=options, saved=saved,
-            )
-        finally:
-            bundle.close()
+            return RunOutcome(result, None)
+        except ModelServiceError as exc:
+            error = {
+                "code": exc.code,
+                "record": exc.record.model_dump() if exc.record else None,
+            }
+            if model is not None:
+                usage = getattr(model, "usage", None)
+                error["usage"] = usage.model_dump() if usage else None
+            return RunOutcome(None, error)
+        except Exception:
+            return RunOutcome(None, {"code": "task_setup_or_execution_error"})
 
     def runtime_settings(self, payload):
         if set(payload) != {"auto_resume"} or type(payload["auto_resume"]) is not bool:
@@ -739,6 +849,21 @@ class ChatService:
         if not c["start_line"] <= start <= c["end_line"]:
             raise ServiceError("source_cursor_outside_citation")
         source = self.snapshots[repository]
+        graph_snap = self.graph_snapshots.get(repository)
+        if graph_snap:
+            return self._clean(
+                read_graph_citation_source(
+                    self.graph_data_dir,
+                    graph_snap,
+                    origin_fields(manifest),
+                    repo_id=repository,
+                    commit=manifest.commit,
+                    path=c["path"],
+                    start_line=start,
+                    end_line=c["end_line"],
+                    column=column,
+                )
+            )
         if isinstance(source, GitHubSource):
             return self._clean(
                 read_text_block(
@@ -753,10 +878,4 @@ class ChatService:
                 )
                 | {"repo_id": repository}
             )
-        # 只读取该任务已有引用；游标无法切换文件/仓库或越过引用结束行。
-        return self._clean(
-            SnapshotTools(self.snapshots[repository]).read_file(
-                c["path"], start, c["end_line"], column
-            )
-            | {"repo_id": repository}
-        )
+        raise ServiceError("workspace_snapshot_unavailable", 409)

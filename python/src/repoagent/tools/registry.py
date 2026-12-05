@@ -7,24 +7,9 @@ from dataclasses import dataclass
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from repoagent.tools.projection import (
-    PRUNE_MARKER as PRUNE_MARKER,
-)
-from repoagent.tools.projection import (
-    compact_navigation as compact_navigation,
-)
-from repoagent.tools.projection import (
-    external_preview as external_preview,
-)
-from repoagent.tools.projection import (
-    head_tail as head_tail,
-)
-from repoagent.tools.projection import (
-    navigation_preview as navigation_preview,
-)
-from repoagent.tools.projection import (
-    preserve as preserve,
-)
+
+def preserve(result, limits=None):
+    return result
 
 
 @dataclass(frozen=True)
@@ -109,7 +94,7 @@ class ToolRegistry:
         if projected.outcome.ok:
             spec = self._specs.get(projected.call.name)
             if spec:
-                projected.outcome.result = external_preview(projected.outcome.result, limits) if spec.origin == "external" else spec.projector(projected.outcome.result, limits)
+                projected.outcome.result = spec.projector(projected.outcome.result, limits)
         return projected
 
     @property

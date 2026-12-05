@@ -4,6 +4,104 @@ import re
 
 MAX_RECOVERY_CHARS = 2_000_000
 _FENCE = re.compile(r"\s*```(?:json)?\s*\n(.*)\n```\s*", re.DOTALL)
+_EMBEDDED_FENCE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL)
+_VALID_ESCAPES = {'"', "\\", "/", "b", "f", "n", "r", "t"}
+_HEX_DIGITS = set("0123456789abcdefABCDEF")
+
+
+def _extract_single_wrapped_object(raw: str) -> str | None:
+    """Strip non-JSON preamble/fence only when a single top-level JSON object is clearly wrapped."""
+    fenced = list(_EMBEDDED_FENCE.finditer(raw))
+    if len(fenced) == 1:
+        before = raw[: fenced[0].start()]
+        after = raw[fenced[0].end() :]
+        candidate = fenced[0].group(1).strip()
+        if (
+            candidate.startswith("{")
+            and candidate.endswith("}")
+            and "{" not in before
+            and "}" not in before
+            and "{" not in after
+            and "}" not in after
+        ):
+            return candidate
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        return None
+    first = raw.find("{")
+    last = raw.rfind("}")
+    if first <= 0 or last <= first:
+        return None
+    prefix = raw[:first]
+    suffix = raw[last + 1 :].strip()
+    if "}" in prefix or (suffix and suffix != "```"):
+        return None
+    return raw[first : last + 1]
+
+
+def _recover_string_escapes_and_controls(raw: str, error: json.JSONDecodeError) -> tuple[str, str]:
+    """Safely escape literal LF/CR/TAB and invalid backslash escapes inside JSON strings only."""
+    output: list[str] = []
+    inside = False
+    fixed_controls = False
+    fixed_escapes = False
+    idx = 0
+    length = len(raw)
+
+    while idx < length:
+        char = raw[idx]
+        if not inside:
+            if char == '"':
+                inside = True
+            output.append(char)
+            idx += 1
+            continue
+
+        if char == '"':
+            inside = False
+            output.append(char)
+            idx += 1
+            continue
+
+        if char == "\\":
+            if idx + 1 >= length:
+                raise error
+            nxt = raw[idx + 1]
+            if nxt in _VALID_ESCAPES:
+                output.append("\\")
+                output.append(nxt)
+                idx += 2
+                continue
+            if (
+                nxt == "u"
+                and idx + 5 < length
+                and all(ch in _HEX_DIGITS for ch in raw[idx + 2 : idx + 6])
+            ):
+                output.append(raw[idx : idx + 6])
+                idx += 6
+                continue
+            # Invalid JSON escape inside a string literal (e.g. regex \d, \s, \w, \. or path \p).
+            output.append("\\\\")
+            fixed_escapes = True
+            idx += 1
+            continue
+
+        if ord(char) < 32:
+            replacement = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(char)
+            if replacement is None:
+                raise error
+            output.append(replacement)
+            fixed_controls = True
+            idx += 1
+            continue
+
+        output.append(char)
+        idx += 1
+
+    if inside or not (fixed_controls or fixed_escapes):
+        raise error
+    kind = "json_string_escapes" if fixed_escapes else "json_string_control_characters"
+    return "".join(output), kind
 
 
 def encode_json(value) -> str:
@@ -29,38 +127,33 @@ def decode_response_json(content, *, recover_controls=False):
     def load(value):
         return json.loads(value, object_pairs_hook=unique_pairs, parse_constant=reject_constant)
 
+    def load_with_string_recovery(candidate, err):
+        recoverable_control = (
+            err.msg.startswith("Invalid control character")
+            and err.pos < len(candidate)
+            and candidate[err.pos] in "\n\r\t"
+        )
+        recoverable_escape = err.msg.startswith(
+            ("Invalid \\escape", "Invalid \\uXXXX escape")
+        )
+        if not (recoverable_control or recoverable_escape):
+            raise err
+        recovered, kind = _recover_string_escapes_and_controls(candidate, err)
+        return load(recovered), kind
+
     try:
-        return load(raw), False
+        return load(raw), None
     except json.JSONDecodeError as error:
-        if (not recover_controls or len(raw) > MAX_RECOVERY_CHARS
-                or not error.msg.startswith("Invalid control character")
-                or error.pos >= len(raw) or raw[error.pos] not in "\n\r\t"):
+        if not recover_controls or len(raw) > MAX_RECOVERY_CHARS:
             raise
-        # Escape only literal LF/CR/TAB *inside* JSON strings. Existing escapes
-        # remain unchanged; truncated strings/objects and all other errors fail.
-        output = []
-        inside = escaped = changed = False
-        for char in raw:
-            if escaped:
-                output.append(char)
-                escaped = False
-            elif char == "\\" and inside:
-                output.append(char)
-                escaped = True
-            elif char == '"':
-                inside = not inside
-                output.append(char)
-            elif inside and ord(char) < 32:
-                replacement = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}.get(char)
-                if replacement is None:
-                    raise error
-                output.append(replacement)
-                changed = True
-            else:
-                output.append(char)
-        if inside or escaped or not changed:
-            raise error
-        return load("".join(output)), True
+        extracted = _extract_single_wrapped_object(raw)
+        if extracted is not None:
+            try:
+                return load(extracted), "json_wrapper_text"
+            except json.JSONDecodeError as inner_error:
+                parsed, _inner_kind = load_with_string_recovery(extracted, inner_error)
+                return parsed, "json_wrapper_text"
+        return load_with_string_recovery(raw, error)
 
 
 def syntax_diagnostic(error):

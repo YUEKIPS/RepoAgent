@@ -6,36 +6,85 @@
 
 RepoAgent 是一个在本地运行的代码仓库问答工具。添加公开 GitHub 仓库后，可以询问功能实现、调用流程或异常条件，并通过回答中的文件路径、行号和源码片段核对结论。
 
-版本 **v1.2.0-rc.1**，图谱问答预发行版。
+版本 **v1.2.0-rc.1**，统一图谱问答主干版（CLI 与 Web 本地服务均由 `graph_v3` 驱动，支持可选 MemP 程序性记忆）。
 
-## 图谱问答
+## 图谱问答与统一命令行
 
-`repoagent-graph` 按固定 Git 提交读取源码，以 Tree-sitter 构建 SQLite 静态代码图谱。六个只读工具支持文件导航、文本查找、定义定位、关系查询、行为探索和分段读源。行为探索结合 BM25 和可选的本地向量索引。静态关系的覆盖和歧义由工具结果报告。
+`repoagent`（兼容别名 `repoagent-graph`）按固定 Git 提交读取源码，以 Tree-sitter 构建 SQLite 静态代码图谱。六个只读工具支持文件导航、文本查找、定义定位、关系查询、行为探索和批量分段读源。行为探索结合 BM25 和可选的本地向量索引；静态关系的覆盖和歧义由工具结果显式报告。
 
-模型请求中的工具说明分别描述功能和适用场景。主提示根据问题类型约束查证深度与交卷条件。模型按段提交证据 ID，宿主校验并生成源码引用。
+模型请求中的工具说明和参数 Schema 明确分工与适用场景；主提示约束工具协同、查证深度与收敛边界；模型按段提交证据 ID，宿主校验并生成源码引用。开启 `--memory-mode proceduralization` 时，还可复用脱敏后的程序性记忆（MemP）辅助工具规划与避坑。
 
 安装步骤见下文。以下示例在 PowerShell 中使用已存在的 Git 仓库，`prepare` 输出固定快照 ID，之后可重用该 ID。
 
 ```powershell
-$graph = '.\.venv\Scripts\repoagent-graph.exe'
-$snapshot = (& $graph prepare ./example-repository --ref HEAD | ConvertFrom-Json).snapshot_id
-& $graph build $snapshot
-& $graph status $snapshot
-& $graph tools $snapshot
+$cli = '.\.venv\Scripts\repoagent.exe'
+$snapshot = (& $cli prepare ./example-repository --ref HEAD | ConvertFrom-Json).snapshot_id
+& $cli build $snapshot
+& $cli status $snapshot
+& $cli tools $snapshot
 ```
 
 模型配置完成后，可在会话中提问并读取引用。作答会将相关问题和源码发送到所配置的模型服务。
 
 ```powershell
-& $graph ask $snapshot '这个功能在哪里定义？' --session audit --model-config config/model.json --env-file .env
-& $graph citation $snapshot 1 --session audit
+& $cli ask $snapshot '这个功能在哪里定义？' --session audit --model-config config/model.json --env-file .env
+& $cli citation $snapshot 1 --session audit
 ```
 
-图谱数据默认保存在 `.repoagent-graph-v3/`。向量检索需要安装 `./python[graph-vectors]`，准备对应的本地 E5 ONNX 模型及分词器，并在构建时指定 `--model-dir` 和 `build --vectors`。查询时使用同一模型目录。
+图谱数据默认保存在 `.repoagent-graph-v3/`。仓库代码侧默认仅使用静态图谱 + BM25（零代码向量）；如需为代码仓库本身启用向量检索，可安装 `./python[graph-vectors]` 并在构建与查询时指定 `--model-dir` 及 `build --vectors`。常用进阶参数：
+
+- `--max-tool-calls N`：覆盖单轮最大工具调用预算（默认 `20`）；
+- `--prompt-profile v2|legacy`：切换新版英文主提示词（默认 `v2`）或旧版兼容提示词。
+
+## 程序性记忆（MemP）
+
+MemP（Procedural Memory）用于沉淀并复用跨仓库的高质量源码调查策略与工具避坑经验（`anti_patterns`），**与仓库代码向量完全解耦**：可保持仓库纯图谱索引，仅对程序性记忆启用独立的本地 ONNX 向量模型或在线 Embedding 接口。
+
+### 1. 开箱导入预训练全局种子库（52 条，0 仓库泄露）
+
+项目内置了 52 条经去领域化与防漂移校验的跨仓全局程序性记忆种子 [config/memp-global-seed.json](config/memp-global-seed.json)，导入即可在 `ask` 或 `web` 中启用：
+
+```powershell
+# 1. 导入内置全局种子库到默认记忆库
+& $cli memory import --input config/memp-global-seed.json
+
+# 2. 查看已导入条目与统计
+& $cli memory list --scope global
+& $cli memory stats
+
+# 3. 使用本地 ONNX 向量模型（如 Qwen3-Embedding-0.6B-ONNX / BGE / Nomic / E5）检索并问答
+& $cli ask $snapshot 'How does request middleware ordering work?' `
+  --session audit --model-config config/model.json --env-file .env `
+  --memory-mode proceduralization --memory-scope global --memory-llm-keywords `
+  --memory-model-dir ./models/qwen3-embedding-0.6b-onnx
+```
+
+如果不使用本地 ONNX 模型，也可以复制 [config/embed-openai.example.json](config/embed-openai.example.json) 配置 OpenAI 兼容 `/v1/embeddings` 服务，并将 `--memory-model-dir` 替换为 `--memory-embed-config config/embed.json`。启用本地 ONNX 向量检索需安装 `./python[graph-vectors]`（含 `sqlite-vec`、`onnxruntime`、`numpy`）。
+
+### 2. 训练、维护与导出
+
+```powershell
+# 批量增量训练（支持可选 --reference-evidence 接入确定性轨迹证据反馈）
+& $cli memory train $snapshot ./questions.jsonl --session train-run `
+  --model-config config/model.json --env-file .env `
+  --memory-mode proceduralization --memory-scope global --memory-update adjustment `
+  --memory-llm-keywords --memory-model-dir ./models/qwen3-embedding-0.6b-onnx
+
+# 查看单条记忆详情 / 导出 / 清理低效条目
+& $cli memory inspect <memory_id>
+& $cli memory export --scope global --status all --output my-memp.json
+& $cli memory prune --dry-run
+```
+
+> 说明：程序性记忆仅作为调查工作流提示（不作为源码证据，严禁直接引用）；`global` 记忆在调整更新时受 `adjust_min_score=0.56` 语义门控保护并保持原脚本不可变，仅追加去领域化工具级 `anti_patterns` 以防跨仓漂移。
 
 ## Web 服务
 
-Web 服务提供现有的仓库池、对话和证据核对界面，启动步骤见下文。图谱问答由上方的独立 CLI 提供。
+Web 服务（`repoagent web` / `python -m repoagent.web`）已统一切换至 `graph_v3` 后端，提供仓库池（支持本地 Git 仓库 `--repo NAME=PATH[@REF]`、旧版快照 `--snapshot` 与公开 GitHub 仓库）、多轮对话、执行轨迹、代码引用核对与可选 MemP（`--memory-mode`）支持：
+
+```powershell
+& $cli web --repo demo=./example-repository --model-config config/model.json --env-file .env --port 8765
+```
 
 ## 可以用它做什么
 
@@ -171,12 +220,14 @@ GitHub 令牌和模型密钥应分别配置。令牌不会将产品的访问范�
 ├─ .env.example
 ├─ config/
 │  ├─ deepseek-model.example.json
-│  └─ extensions.example.json
+│  ├─ embed-openai.example.json
+│  ├─ extensions.example.json
+│  └─ memp-global-seed.json
 ├─ examples/offline.json
 └─ python/
    ├─ pyproject.toml
    └─ src/repoagent/
-      ├─ graph_v3/     # 固定提交、图谱工具与段落引用
+      ├─ graph_v3/     # 固定提交、图谱工具、段落引用与 memory/（MemP）
       ├─ web/          # 本地页面与接口
       ├─ execution/    # Agent 执行、会话、上下文、证据与发布
       ├─ repositories/ # GitHub 来源与缓存

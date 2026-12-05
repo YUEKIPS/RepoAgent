@@ -25,19 +25,18 @@ dependencies = [
   "pydantic==2.14.3",
   "openai==3.36.1",
   "httpx2==2.16.0",
-  "mcp==2.3.0",
   "jsonschema==4.26.0",
   "PyYAML==6.0.3",
   "tokenizers==0.23.3",
 ]
 
 [project.scripts]
-# 安装后提供 repoagent 命令，等价调用 cli.main。
-repoagent = "repoagent.cli:main"
+# 安装后提供 repoagent 主命令（已统一切换至 graph_v3）及 repoagent-graph 兼容别名。
+repoagent = "repoagent.graph_v3.cli:main"
 repoagent-graph = "repoagent.graph_v3.cli:main"
 
 [project.optional-dependencies]
-graph-vectors = ["sqlite-vec==0.1.6", "onnxruntime==1.23.2"]
+graph-vectors = ["sqlite-vec==0.1.6", "onnxruntime==1.23.2", "numpy>=1.26"]
 
 [tool.setuptools.packages.find]
 # src 布局避免把测试目录等内容误当成发行包。

@@ -447,6 +447,9 @@ class ModelRequest(StrictModel):
     runtime_memory: dict | None = None
     runtime_summary_input: dict | None = None
     session_messages: list[dict] = Field(default_factory=list)
+    procedural_memory: list[dict] = Field(
+        default_factory=list, exclude_if=lambda v: not v
+    )
 
 
 # 统一内部响应：规划、最终回答、单工具或批工具，kind决定唯一载荷。
@@ -568,9 +571,22 @@ class ModelCallRecord(StrictModel):
     usage_batch_id: str | None = None
     usage_status: Literal["reported", "unknown", "not_sent", "duplicate"] | None = None
     finish_reason: str | None = None
-    response_shape: Literal["plan_object", "answer_object", "summary_object", "citation_patch_object", "review_object"] | None = None
-    response_recovery: Literal["json_string_control_characters"] | None = None
-    validation_stage: Literal["json_syntax", "schema"] | None = None
+    response_shape: Literal[
+        "plan_object",
+        "answer_object",
+        "summary_object",
+        "citation_patch_object",
+        "review_object",
+        "answer_with_paragraph_evidence",
+    ] | None = None
+    response_recovery: Literal[
+        "json_string_control_characters",
+        "json_string_escapes",
+        "json_wrapper_text",
+        "markup_outer_fence",
+        "markup_trailing_summary",
+    ] | None = None
+    validation_stage: Literal["json_syntax", "markup_syntax", "schema"] | None = None
     error_code: str | None = None
     # 仅安全的异常类别，不保存异常文字、代理地址、请求头或凭据。
     transport_failure: (
@@ -654,6 +670,8 @@ class Result(StrictModel):
     conversation_context: dict | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    engine: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    memory: dict | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def consistent_status(self):

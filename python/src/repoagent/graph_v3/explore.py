@@ -9,9 +9,10 @@ from .syntax import utf8_boundary
 from .tools import node_item
 
 ANCHORS = re.compile(r"[\w][\w./:-]*", re.UNICODE)
-MAX_BYTES = 16 * 1024
-MAX_LINES = 120
-MAX_FILES = 4
+MAX_BYTES = 24 * 1024
+MAX_LINES = 180
+MAX_FILES = 6
+MAX_RELATED_FILES = 16
 
 
 def lexical(inv, query, scope, limit):
@@ -57,7 +58,7 @@ def anchors(inv, query, keywords, symbols, scope):
     )
 
 
-def selected_chunks(inv, word, vector, limit=12):
+def selected_chunks(inv, word, vector, limit=16):
     ranks = defaultdict(float)
     for result in (word, vector):
         for rank, item in enumerate(result, start=1):
@@ -122,6 +123,7 @@ def explore(
         definitions=[],
         relations=[],
         windows=[],
+        related_files=[],
         retrieval={},
         truncated=False,
         coverage=inv.coverage(),
@@ -235,6 +237,24 @@ def explore(
                 used_lines.update((path, line["line"]) for line in material)
                 break
             material = material[:-1]
+    related_reasons: dict[str, list[str]] = defaultdict(list)
+    related_symbols: dict[str, list[str]] = defaultdict(list)
+    for path, _, _, why in windows:
+        if path not in used_files and why not in related_reasons[path]:
+            related_reasons[path].append(why)
+    for node in nodes.values():
+        npath = node["path"]
+        if npath not in used_files:
+            if not related_reasons[npath]:
+                related_reasons[npath].append("related_definition")
+            if node["name"] not in related_symbols[npath]:
+                related_symbols[npath].append(node["name"])
+    for rel_path, reasons in list(related_reasons.items())[:MAX_RELATED_FILES]:
+        entry = {"path": rel_path, "reasons": reasons[:2]}
+        if related_symbols[rel_path]:
+            entry["symbols"] = related_symbols[rel_path][:4]
+        if not add_item(response, "related_files", entry):
+            break
     for symbol_id, node in nodes.items():
         if symbol_id not in {item["symbol_id"] for item in response["anchors"]}:
             add_item(response, "definitions", node)

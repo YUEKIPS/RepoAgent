@@ -38,6 +38,125 @@ def object_schema(fields, required=()):
 
 SCHEMAS = {
     "list_files": (
+        "List paths by dir, glob, or language with readability and graph coverage.",
+        object_schema(
+            {
+                "path": PATH | {"description": "Start dir"},
+                "pattern": PATH | {"description": "Glob"},
+                "language": LANGUAGE,
+                "depth": {"type": "integer", "minimum": 0, "maximum": 100},
+                **PAGE_FIELDS,
+            }
+        ),
+    ),
+    "find_text": (
+        "Find literal or regex matches (or per-file counts via output_mode=files) in readable files.",
+        object_schema(
+            {
+                "text": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Literal or regex"},
+                "path": PATH | {"description": "Dir/file scope"},
+                "language": LANGUAGE,
+                "regex": {"type": "boolean", "description": "Regex mode"},
+                "case_sensitive": {"type": "boolean", "description": "Default true"},
+                "output_mode": {"enum": ["matches", "files"], "description": "matches or files"},
+                **PAGE_FIELDS,
+            },
+            ("text",),
+        ),
+    ),
+    "find_definitions": (
+        "Find definitions by name, file outline by path, or enclosing decl by path+line.",
+        object_schema(
+            {
+                "name": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Symbol name (not with line)"},
+                "path": PATH | {"description": "File/dir (path-only=outline)"},
+                "line": LINE | {"description": "Line (with path, no name)"},
+                **PAGE_FIELDS,
+            }
+        ),
+    ),
+    "query_relations": (
+        "Query static relations from symbol_id by direction, kinds, max_depth, or target_id.",
+        object_schema(
+            {
+                "symbol_id": ID | {"description": "Start symbol_id"},
+                "target_id": ID | {"description": "Target ID (shortest path)"},
+                "direction": {"enum": ["in", "out"], "description": "out=callees/bases;in=callers/subclasses"},
+                "kinds": {
+                    "type": "array",
+                    "items": {"enum": list(EDGE_TYPES)},
+                    "minItems": 1,
+                    "maxItems": 4,
+                    "uniqueItems": True,
+                },
+                "max_depth": {"type": "integer", "minimum": 1, "maximum": 3, "description": "1-3 hops"},
+            },
+            ("symbol_id",),
+        ),
+    ),
+    "read_lines": (
+        "Batch-read up to 8 source ranges; use cursor to continue truncated spans.",
+        object_schema(
+            {
+                "ranges": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "description": "Batch ranges (max 8)",
+                    "items": object_schema(
+                        {
+                            "path": PATH,
+                            "start_line": LINE,
+                            "end_line": LINE,
+                            "cursor": PAGE_FIELDS["cursor"],
+                        },
+                        ("path", "start_line", "end_line"),
+                    ),
+                }
+            },
+            ("ranges",),
+        ),
+    ),
+    "explore_behavior": (
+        "Retrieve candidate definitions, 2-hop relations, cited snippets, and related_files from a behavior question.",
+        object_schema(
+            {
+                "question": {"type": "string", "minLength": 1, "maxLength": 2400, "description": "Behavior question (only required)"},
+                "keywords": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 160},
+                    "description": "Optional keywords",
+                },
+                "symbol_ids": {"type": "array", "maxItems": 8, "items": ID, "description": "Optional (omit if unknown)"},
+                "path": PATH | {"description": "Optional dir scope"},
+            },
+            ("question",),
+        ),
+    ),
+}
+JOURNAL = """
+CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, binding TEXT);
+CREATE TABLE IF NOT EXISTS event (seq INTEGER PRIMARY KEY, session TEXT, call_id TEXT, name TEXT,
+    args TEXT, result TEXT, elapsed REAL, state TEXT, cache_key TEXT, UNIQUE(session,call_id));
+CREATE INDEX IF NOT EXISTS event_cached ON event(session,cache_key,state,seq);
+CREATE TABLE IF NOT EXISTS qa_evidence (seq INTEGER PRIMARY KEY, session TEXT NOT NULL,
+    fragment_key TEXT NOT NULL, fragment TEXT NOT NULL, UNIQUE(session,fragment_key));
+CREATE TABLE IF NOT EXISTS qa_turn (seq INTEGER PRIMARY KEY, session TEXT NOT NULL,
+    id TEXT NOT NULL, question TEXT NOT NULL, result TEXT, UNIQUE(session,id));
+CREATE TABLE IF NOT EXISTS qa_request (session TEXT NOT NULL, turn_id TEXT NOT NULL,
+    id TEXT NOT NULL, stage TEXT NOT NULL, manifest TEXT NOT NULL, wire_sha256 TEXT NOT NULL,
+    PRIMARY KEY(session,id));
+CREATE TABLE IF NOT EXISTS qa_candidate (session TEXT NOT NULL, turn_id TEXT NOT NULL,
+    kind TEXT NOT NULL, candidate TEXT NOT NULL, issues TEXT NOT NULL,
+    PRIMARY KEY(session,turn_id,kind));
+"""
+
+
+PROMPT_PROFILES = ("v2", "legacy")
+
+LEGACY_SCHEMAS = {
+    "list_files": (
         "按目录、路径模式或语言列出文件路径。返回匹配路径、可读状态、图谱覆盖状态与续页位置。",
         object_schema(
             {
@@ -130,25 +249,15 @@ SCHEMAS = {
         ),
     ),
 }
-JOURNAL = """
-CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, binding TEXT);
-CREATE TABLE IF NOT EXISTS event (seq INTEGER PRIMARY KEY, session TEXT, call_id TEXT, name TEXT,
-    args TEXT, result TEXT, elapsed REAL, state TEXT, cache_key TEXT, UNIQUE(session,call_id));
-CREATE INDEX IF NOT EXISTS event_cached ON event(session,cache_key,state,seq);
-CREATE TABLE IF NOT EXISTS qa_evidence (seq INTEGER PRIMARY KEY, session TEXT NOT NULL,
-    fragment_key TEXT NOT NULL, fragment TEXT NOT NULL, UNIQUE(session,fragment_key));
-CREATE TABLE IF NOT EXISTS qa_turn (seq INTEGER PRIMARY KEY, session TEXT NOT NULL,
-    id TEXT NOT NULL, question TEXT NOT NULL, result TEXT, UNIQUE(session,id));
-CREATE TABLE IF NOT EXISTS qa_request (session TEXT NOT NULL, turn_id TEXT NOT NULL,
-    id TEXT NOT NULL, stage TEXT NOT NULL, manifest TEXT NOT NULL, wire_sha256 TEXT NOT NULL,
-    PRIMARY KEY(session,id));
-CREATE TABLE IF NOT EXISTS qa_candidate (session TEXT NOT NULL, turn_id TEXT NOT NULL,
-    kind TEXT NOT NULL, candidate TEXT NOT NULL, issues TEXT NOT NULL,
-    PRIMARY KEY(session,turn_id,kind));
-"""
 
 
-def registry_for(investigation):
+def schemas_for(prompt_profile: str = "v2"):
+    if prompt_profile not in PROMPT_PROFILES:
+        raise ValueError(f"invalid_prompt_profile: {prompt_profile}")
+    return LEGACY_SCHEMAS if prompt_profile == "legacy" else SCHEMAS
+
+
+def registry_for(investigation, *, prompt_profile: str = "v2"):
     registry = ToolRegistry()
 
     def wrap(handler):
@@ -161,7 +270,7 @@ def registry_for(investigation):
 
         return invoke
 
-    for name, (description, schema) in SCHEMAS.items():
+    for name, (description, schema) in schemas_for(prompt_profile).items():
         registry.register(
             ToolSpec(
                 name,
@@ -175,12 +284,15 @@ def registry_for(investigation):
 
 
 class InvestigationSession:
-    def __init__(self, root, investigation, session=None):
+    def __init__(self, root, investigation, session=None, *, prompt_profile: str = "v2"):
         session = session or uuid4().hex
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", session):
             raise ValueError("invalid_session_id")
+        if prompt_profile not in PROMPT_PROFILES:
+            raise ValueError(f"invalid_prompt_profile: {prompt_profile}")
         self.id = session
-        self.registry = registry_for(investigation)
+        self.prompt_profile = prompt_profile
+        self.registry = registry_for(investigation, prompt_profile=prompt_profile)
         self.dispatcher = Dispatcher(investigation, registry=self.registry)
         self.investigation = investigation
         binding = digest(

@@ -4,6 +4,7 @@ from contextlib import closing
 from struct import pack
 
 import pytest
+
 from repoagent.graph_v3.bindings import Project
 from repoagent.graph_v3.explore import MAX_BYTES
 from repoagent.graph_v3.index import build, json_text, metadata
@@ -429,3 +430,78 @@ def test_implicit_receiver_and_reassignment():
     )
     assert first.targets[0].qualified == "a.A.helper"
     assert not second.targets and second.reason == "shadowed_or_dynamic"
+
+
+def test_find_text_regex_files_mode_read_lines_batch_and_explore_related(tmp_path):
+    from repoagent.graph_v3.evidence import project_source
+    from repoagent.graph_v3.tools import READ_BATCH_MAX_BYTES, READ_ITEM_MAX_BYTES
+
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    files = {
+        f"pkg/mod{i}.py": (
+            f"def version_gate_{i}():\n"
+            f"    # minimum_version check {i}\n"
+            f"    return 'TOKEN_{i}' + '{'a' * 9000}'\n"
+        )
+        for i in range(9)
+    }
+    files["tests/test_version_gate.py"] = (
+        "def test_minimum_version():\n    assert 'MINIMUM_VERSION'.lower() == 'minimum_version'\n"
+    )
+    files["giant.txt"] = "z" * 25_000 + "\n"
+    snap = prepare(data, repo, commit(repo, files))
+    build(data, snap)
+    with (
+        closing(Investigation(data, snap)) as inv,
+        closing(InvestigationSession(data, inv, "p2tools")) as session,
+    ):
+        # 1. find_text output_mode='files' + regex + case_sensitive=False
+        res_files = session.call(
+            "find_text",
+            {
+                "text": r"minimum_version|TOKEN_[0-2]",
+                "regex": True,
+                "case_sensitive": False,
+                "output_mode": "files",
+            },
+        )
+        assert res_files["ok"], res_files
+        assert res_files["result"]["output_mode"] == "files"
+        by_path = {item["path"]: item for item in res_files["result"]["items"]}
+        assert "tests/test_version_gate.py" in by_path
+        assert by_path["tests/test_version_gate.py"]["match_count"] == 3
+        assert by_path["pkg/mod0.py"]["match_count"] == 2
+        assert len(by_path) == 10
+
+        # Invalid regex returns recoverable error instead of crashing
+        bad_rx = session.call("find_text", {"text": "[unclosed", "regex": True})
+        assert not bad_rx["ok"] and bad_rx["error"]["recoverable"]
+
+        # 2. read_lines allows >16KB total across a batch while capping any single giant item at 16KB
+        batch = inv.read_lines(
+            [
+                {"path": "pkg/mod0.py", "start_line": 1, "end_line": 3},
+                {"path": "pkg/mod1.py", "start_line": 1, "end_line": 3},
+                {"path": "pkg/mod2.py", "start_line": 1, "end_line": 3},
+            ]
+        )["items"]
+        assert all(item["status"] == "matched" and item["next_cursor"] is None for item in batch)
+        total_bytes = sum(len(item["text"].encode()) for item in batch)
+        assert READ_ITEM_MAX_BYTES < total_bytes <= READ_BATCH_MAX_BYTES
+
+        giant = inv.read_lines([{"path": "giant.txt", "start_line": 1, "end_line": 1}])["items"][0]
+        assert len(giant["text"].encode()) == READ_ITEM_MAX_BYTES and giant["next_cursor"] is not None
+
+        # 3. explore_behavior respects MAX_BYTES, widens files to 6, surfaces related_files, and projects cleanly
+        exp = session.call("explore_behavior", {"question": "minimum_version version_gate"})
+        assert exp["ok"], exp
+        payload = exp["result"]
+        assert len(json_text(payload).encode()) <= MAX_BYTES + 256
+        assert len({w["path"] for w in payload["windows"]}) <= 6
+        assert isinstance(payload["related_files"], list) and len(payload["related_files"]) >= 1
+        assert not ({r["path"] for r in payload["related_files"]} & {w["path"] for w in payload["windows"]})
+        projected, groups = project_source(inv, "explore_behavior", payload)
+        assert projected["related_files"] == payload["related_files"]
+        assert groups
