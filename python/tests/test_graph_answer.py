@@ -121,7 +121,7 @@ def test_graph_answer_sources_and_follow_up(prepared_graph):
             report = render_report(graph, result)
             assert "&lt;answer&gt;" in report and "终点" not in report
             assert "long.txt:1" in report and "截断片段" in report
-            assert result["answer"] == "<answer>\n\n〔long.txt:1〕"
+            assert result["answer"] == "<answer>\n\n## Sources\n- `long.txt` (line 1)"
             assert '<a class="citation" href="#E3">long.txt:1</a>' in report
             manifests = [
                 json.loads(r[0])
@@ -168,8 +168,9 @@ def test_graph_answer_sources_and_follow_up(prepared_graph):
                 Limits(max_model_requests=2),
             )
             assert invalid["citation_validation"] == "partial"
-            assert invalid["answer"].startswith("Observed text.\n\n〔long.txt:1〕\n\n")
+            assert invalid["answer"].startswith("Observed text.\n\n> **Scope notes**\n")
             assert "Unlinked." not in invalid["answer"] and "Omitted 1 additional section(s)" in invalid["answer"]
+            assert "## Sources\n- `long.txt` (line 1)" in invalid["answer"]
             assert graph.previous_turns(1)[0]["answer"] == "Observed text.\n\n" + invalid["limitations"][0]
 
 
@@ -209,7 +210,7 @@ def test_graph_fixed_source_markdown_and_legacy_turn(prepared_graph):
             graph.repository = "https://github.com/example/project"
             result = graph.ask("Find the source", ScriptedModel([read("src", "auth.py", 2, 2), answer("E1")]))
             link = f"https://github.com/example/project/blob/{version}/auth.py#L2"
-            assert result["answer"] == f"Observed text.\n\n[auth.py:2]({link})"
+            assert result["answer"] == f"Observed text.\n\n## Sources\n- `auth.py` (line [2]({link}))"
             assert f'href="{link}"' in render_report(graph, result)
             legacy = dict(result, answer="Historical answer [C1].", contract="graph-answer-v2")
             del legacy["paragraphs"]
@@ -287,10 +288,12 @@ def test_graph_repairs_only_the_rejected_paragraph(prepared_graph, needs_source)
     assert result["execution_status"] == "SUCCEEDED", result
     assert result["citation_validation"] == "complete"
     repaired_text = "The handler validates the payload." if needs_source else middle
-    repaired_references = "〔checkout.py:5–7〕 · 〔auth.py:2〕" if needs_source else "〔auth.py:2〕"
-    assert result["answer"] == "\n\n".join([
-        first, "〔auth.py:2〕", repaired_text, repaired_references, last, "〔auth.py:2〕",
-    ])
+    expected_sources = (
+        "## Sources\n- `auth.py` (line 2)\n- `checkout.py` (lines 5–7)"
+        if needs_source
+        else "## Sources\n- `auth.py` (line 2)"
+    )
+    assert result["answer"] == "\n\n".join([first, repaired_text, last, expected_sources])
     assert [p["markdown"] for p in result["paragraphs"]] == [first, repaired_text, last]
     assert report.index(first) < report.index(repaired_text) < report.index(last)
     assert "Unrequested edit." not in report
@@ -351,12 +354,14 @@ def test_graph_id_protocol_with_local_provider_responses(prepared_graph, monkeyp
                 ],
                 finish="tool_calls",
             )
-        elif (len(wires) == 3 and failure in {"json_syntax", "repeated", "budget"}) or (
-            len(wires) == 4 and failure == "repeated"
+        elif (len(wires) == 3 and failure in {"json_syntax", "budget"}) or (
+            len(wires) >= 3 and failure == "repeated"
         ):
             provider = response("[C2] malformed draft, never replay this body.")
         elif len(wires) == 3 and failure == "schema":
             provider = response(json.dumps(reply("E1") | {"paragraphs": "not a list"}))
+        elif failure is None:
+            provider = response('<section id="P1" evidence="E1">\nObserved text.\n</section>')
         else:
             provider = response(json.dumps(reply("E1")))
         completion = provider.json()
@@ -382,7 +387,8 @@ def test_graph_id_protocol_with_local_provider_responses(prepared_graph, monkeyp
         )
         assert session.registry.schemas() == registered
         assert session.registry.fingerprint == fingerprint
-    assert len(wires) == (3 if failure in {None, "budget"} else 4)
+    expected_wires = 3 if failure in {None, "budget"} else 5 if failure == "repeated" else 4
+    assert len(wires) == expected_wires
     assert [t["function"]["name"] for t in wires[0]["tools"]] == [
         "list_files",
         "find_text",
@@ -413,8 +419,8 @@ def test_graph_id_protocol_with_local_provider_responses(prepared_graph, monkeyp
     assert tool_message["tool_call_id"] == "read-1"
     assert json.loads(tool_message["content"])["result"]["items"][0]["evidence_ids"] == ["E1"]
     for wire in wires[1:]:
-        assert '"evidence_ids"' in wire["messages"][0]["content"]
-        assert '"paragraphs"' in wire["messages"][0]["content"]
+        assert '<section id="P1" evidence="E1">' in wire["messages"][0]["content"]
+        assert "response_format" not in wire
         assert '"claims"' not in wire["messages"][0]["content"]
         assert wires[0]["tools"] == wire["tools"]
         context = json.loads(wire["messages"][-1]["content"])["host_control"]
@@ -428,7 +434,7 @@ def test_graph_id_protocol_with_local_provider_responses(prepared_graph, monkeyp
         "content_review" not in json.loads(wire["messages"][1]["content"])
         for wire in wires
     )
-    if len(wires) == 4:
+    if len(wires) >= 4:
         assert "malformed draft" not in json.dumps(wires[-1]["messages"])
         notice, = json.loads(wires[-1]["messages"][-1]["content"])["host_control"][
             "previous_failure_summary"
@@ -672,7 +678,7 @@ def test_graph_structured_markdown_with_code_and_tables_validates(prepared_graph
     assert "| Condition | Behavior | Location |" in result["answer"]
     assert "```python" in result["answer"]
     assert "`checkout.py:5-7`" in result["answer"]
-    assert "〔checkout.py:5–7〕" in result["answer"]
+    assert "## Sources\n- `checkout.py` (lines 5–7)" in result["answer"]
     assert "Branch Comparison" in report
 
 
@@ -684,15 +690,149 @@ def test_limitations_render_as_separate_scope_notes():
         render_answer_markdown,
     )
 
-    citation = {"path": "a.py", "start_line": 3, "end_line": 4, "commit": "c" * 40}
-    paragraph = AnswerParagraph(paragraph_id="P1", markdown="Body.", evidence_ids=["E1"])
-    rendered = render_answer_markdown([paragraph], {"E1": citation}, ["Gap one.", "Gap two."], "local")
-    assert rendered == "Body.\n\n〔a.py:3–4〕\n\n> **Scope notes**\n> - Gap one.\n> - Gap two."
-    assert render_answer_markdown([paragraph], {"E1": citation}, [], "local") == "Body.\n\n〔a.py:3–4〕"
+    c1 = {"path": "a.py", "start_line": 3, "end_line": 4, "commit": "c" * 40}
+    c2 = {"path": "a.py", "start_line": 20, "end_line": 20, "commit": "c" * 40}
+    c3 = {"path": "b.py", "start_line": 10, "end_line": 15, "commit": "c" * 40}
+    p1 = AnswerParagraph(paragraph_id="P1", markdown="Body one.", evidence_ids=["E1", "E2"])
+    p2 = AnswerParagraph(paragraph_id="P2", markdown="Body two.", evidence_ids=["E1", "E3"])
+    rendered = render_answer_markdown([p1], {"E1": c1, "E2": c2}, ["Gap one.", "Gap two."], "local")
+    assert rendered == (
+        "Body one.\n\n"
+        "> **Scope notes**\n> - Gap one.\n> - Gap two.\n\n"
+        "## Sources\n- `a.py` (lines 3–4, 20)"
+    )
+    rendered_multi = render_answer_markdown(
+        [p1, p2], {"E1": c1, "E2": c2, "E3": c3}, [], "https://github.com/org/repo"
+    )
+    assert rendered_multi == (
+        "Body one.\n\n"
+        "Body two.\n\n"
+        "## Sources\n"
+        f"- `a.py` (lines [3–4](https://github.com/org/repo/blob/{'c'*40}/a.py#L3-L4), "
+        f"[20](https://github.com/org/repo/blob/{'c'*40}/a.py#L20))\n"
+        f"- `b.py` (lines [10–15](https://github.com/org/repo/blob/{'c'*40}/b.py#L10-L15))"
+    )
     # Without paragraphs the limitation itself remains the visible message.
     assert render_answer_markdown([], {}, [INSUFFICIENT_SOURCE], "local") == INSUFFICIENT_SOURCE
     assert "framework conventions" in INSTRUCTION and "## Summary" in INSTRUCTION
-    assert "limitations: [] once core code is verified" in INSTRUCTION
+    assert "Omit `<limitations>` once core code is verified" in INSTRUCTION
+    assert "data only" in INSTRUCTION
+
+
+def test_decode_response_markup_sections_codeblocks_tables_and_errors():
+    from repoagent.models.response_markup import (
+        MarkupSyntaxError,
+        decode_response_markup,
+    )
+
+    # 1. Freeform Markdown with quotes, regex backslashes, tables, and embedded <section> inside code fences.
+    raw = (
+        '<section id="P1" evidence="E1">\n'
+        'Regex `^([\\w{}.,-]+):\\s+"quoted"` works in `pkg/mod.py:12`.\n'
+        "</section>\n\n"
+        '<section id="P2" evidence="E1, E2">\n'
+        "## Example\n\n"
+        "```xml\n"
+        '<section id="P99" evidence="E99">\n'
+        "Literal example tag inside fence must not split!\n"
+        "</section>\n"
+        "```\n\n"
+        "| Key | Value |\n"
+        "| --- | --- |\n"
+        '| `--flag` | `"default"` |\n'
+        "</section>\n\n"
+        "<limitations>\n"
+        "- No benchmark fixture exists.\n"
+        "</limitations>"
+    )
+    ans, recovery = decode_response_markup(raw)
+    assert recovery is None
+    assert ans.answer_status == "answered"
+    assert [p.paragraph_id for p in ans.paragraphs] == ["P1", "P2"]
+    assert ans.paragraphs[0].evidence_ids == ["E1"]
+    assert ans.paragraphs[1].evidence_ids == ["E1", "E2"]
+    assert '<section id="P99" evidence="E99">' in ans.paragraphs[1].markdown
+    assert '| `--flag` | `"default"` |' in ans.paragraphs[1].markdown
+    assert ans.limitations == ["No benchmark fixture exists."]
+
+    # 2. Empty/self-closing section, inline tags, self-closing limitations, and horizontal rules.
+    repaired, _ = decode_response_markup('<section id="P2" evidence="E1,E3"/>')
+    assert repaired.paragraphs[0].paragraph_id == "P2"
+    assert repaired.paragraphs[0].markdown is None
+    assert repaired.paragraphs[0].evidence_ids == ["E1", "E3"]
+
+    inline_mix, _ = decode_response_markup(
+        '<section id="P1" evidence="E1">Inline body.</section>\n'
+        "---\n"
+        '<section id="P2" evidence="E2">\nTrailing close.</section>\n'
+        "<limitations/>\n"
+        "<limitations></limitations>\n"
+        "<limitations>None</limitations>"
+    )
+    assert [p.markdown for p in inline_mix.paragraphs] == ["Inline body.", "Trailing close."]
+    assert inline_mix.limitations == []
+
+    # 3. Outer markdown fence unwrap and insufficient_evidence block.
+    insuff, rec = decode_response_markup(
+        "```markdown\n<insufficient_evidence>\n- Feature not found in repo.\n</insufficient_evidence>\n```"
+    )
+    assert rec == "markup_outer_fence"
+    assert insuff.answer_status == "insufficient_evidence"
+    assert insuff.paragraphs == []
+    assert insuff.limitations == ["Feature not found in repo."]
+
+    # 3b. Trailing unwrapped ## Summary after closed sections recovers cleanly with markup_trailing_summary.
+    trailing_sum, sum_rec = decode_response_markup(
+        '<section id="P1" evidence="E1">\nCore body.\n</section>\n\n'
+        "## Summary\n\nShort recap.\n\n<limitations/>"
+    )
+    assert sum_rec == "markup_trailing_summary"
+    assert [p.paragraph_id for p in trailing_sum.paragraphs] == ["P1", "P2"]
+    assert trailing_sum.paragraphs[1].markdown == "## Summary\n\nShort recap."
+    assert trailing_sum.paragraphs[1].evidence_ids == []
+
+    # 4. Strict error diagnostics on unclosed tags, missing tags, or leaked prose outside tags.
+    with pytest.raises(MarkupSyntaxError, match="unclosed_tag:section"):
+        decode_response_markup('<section id="P1" evidence="E1">\nUnclosed body.')
+    with pytest.raises(MarkupSyntaxError, match="content_outside_sections"):
+        decode_response_markup('Loose text outside\n<section id="P1" evidence="E1">\nBody\n</section>')
+    with pytest.raises(MarkupSyntaxError, match="missing_section_tags"):
+        decode_response_markup("Just plain markdown with no section tags at all.")
+
+
+def test_summary_section_inherits_verified_evidence_without_repair():
+    from repoagent.execution.contracts import AnswerParagraph, ParagraphAnswer
+    from repoagent.graph_v3.answer import GraphAnswerTurn
+
+    cand = ParagraphAnswer(
+        answer_status="answered",
+        paragraphs=[
+            AnswerParagraph(paragraph_id="P1", markdown="Core flow.", evidence_ids=["E1"]),
+            AnswerParagraph(paragraph_id="P2", markdown="## Details\nBody.", evidence_ids=["E2"]),
+            AnswerParagraph(paragraph_id="P3", markdown="## Summary\nRecap.", evidence_ids=[]),
+        ],
+        limitations=[],
+    )
+    updated, issues = GraphAnswerTurn._inherit_summary_evidence(
+        cand, {"P3": "missing_paragraph_evidence"}
+    )
+    assert issues == {}
+    assert updated.paragraphs[-1].evidence_ids == ["E1", "E2"]
+
+    # Non-summary missing evidence MUST NOT inherit automatically.
+    non_summary = cand.model_copy(
+        update={
+            "paragraphs": [
+                cand.paragraphs[0],
+                AnswerParagraph(paragraph_id="P2", markdown="## Extra\nUncited.", evidence_ids=[]),
+            ]
+        }
+    )
+    same, kept_issues = GraphAnswerTurn._inherit_summary_evidence(
+        non_summary, {"P2": "missing_paragraph_evidence"}
+    )
+    assert kept_issues == {"P2": "missing_paragraph_evidence"}
+    assert same.paragraphs[-1].evidence_ids == []
 
 
 def test_recovered_answer_matches_question_language():

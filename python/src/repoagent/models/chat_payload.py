@@ -2,14 +2,33 @@
 
 import json
 
-from repoagent.execution.contracts import (
-    ModelRequest,
-    ParagraphAnswer,
-)
+from repoagent.execution.contracts import ModelRequest
 from repoagent.models.base import ModelServiceError
 from repoagent.models.config import ModelConfig
 from repoagent.models.response_json import encode_json as encode
 from repoagent.tools.search import source_lines
+
+MARKUP_FORMAT_SPEC = (
+    "\nReturn native tool calls if permitted, or your final answer using ONLY `<section>` tags (plain Markdown inside; no JSON escaping):\n"
+    '<section id="P1" evidence="E1">\n'
+    "`create_order()` (`orders/service.py:42`) computes decremented stock in memory and returns an `OrderDraft` without persisting inventory.\n"
+    "</section>\n\n"
+    '<section id="P2" evidence="E1,E2">\n'
+    "## Execution Flow\n\n"
+    "```python\n"
+    "draft = OrderDraft(remaining=item.stock - qty)  # persist=False by default\n"
+    "```\n\n"
+    "| Step | Symbol | Role |\n"
+    "| --- | --- | --- |\n"
+    "| 1 | `create_order` (`orders/service.py:44`) | Computes in-memory draft |\n"
+    "| 2 | `commit_stock` (`orders/inventory.py:18`) | Persists inventory changes |\n"
+    "</section>\n\n"
+    '<section id="P3" evidence="E1,E2">\n'
+    "## Summary\n\n"
+    "Stock calculation stays in memory in `create_order()`; persistence is delegated to `commit_stock()`.\n"
+    "</section>\n"
+    "Optional only for blocking gaps: `<limitations>...</limitations>`. If unanswerable: `<insufficient_evidence>...</insufficient_evidence>`."
+)
 
 
 def compact_schema(value):
@@ -42,33 +61,7 @@ def build_payload(
     if request.available_tools and config.output.tools != "native":
         raise ModelServiceError(code="unsupported_model_capability")
     model_id = config.model
-    schema = ParagraphAnswer.model_json_schema()
-    example = {
-        "answer_status": "answered",
-        "paragraphs": [
-            {
-                "paragraph_id": "P1",
-                "markdown": "`create_order()` (`orders/service.py:42`) computes decremented stock in memory and returns an `OrderDraft` without persisting inventory.",
-                "evidence_ids": ["E1"],
-            },
-            {
-                "paragraph_id": "P2",
-                "markdown": "## Execution Flow\n\n- `orders/service.py:44`: returns `OrderDraft(remaining=item.stock - qty)` (`persist=False` by default).\n- `orders/inventory.py:18`: `commit_stock()` handles persistence separately.",
-                "evidence_ids": ["E1", "E2"],
-            },
-        ],
-        "limitations": [],
-    }
-    definitions = schema.pop("$defs", {})
-    if definitions:
-        schema["$defs"] = definitions
-    system = (
-        request.instruction
-        + "\nReturn native tool calls if permitted or this JSON object: "
-        + encode(compact_schema(schema))
-        + "\nJSON example: "
-        + encode(example)
-    )
+    system = request.instruction + MARKUP_FORMAT_SPEC
     content = {
         "query": request.query.model_dump(exclude={"policy"}),
         "evidence": [
@@ -156,7 +149,6 @@ def build_payload(
         "temperature": int(config.generation.temperature)
         if config.generation.temperature.is_integer()
         else config.generation.temperature,
-        "response_format": {"type": "json_object"},
     }
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
