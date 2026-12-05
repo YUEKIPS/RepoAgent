@@ -128,6 +128,18 @@ class Project:
             if facts.language in C_FAMILY:
                 for ref in self.imports[path]:
                     self.includes[path].update(self.file_targets(path, ref))
+        self.bases: dict[str, list[Node]] = defaultdict(list)
+        for path, facts in files.items():
+            for ref in facts.references:
+                if ref.kind != "INHERITS":
+                    continue
+                origin = self.by_local.get((path, ref.owner), self.file_nodes[path])
+                if origin.kind not in TYPES - {"module", "namespace"}:
+                    continue
+                resolved = self.resolve(path, ref)
+                for target in resolved.targets:
+                    if target.id != origin.id and target not in self.bases[origin.id]:
+                        self.bases[origin.id].append(target)
 
     def go_import_path(self, path):
         parent = posixpath.dirname(path)
@@ -202,7 +214,7 @@ class Project:
             return qualify(mod, tail)
         return value
 
-    def imported_nodes(self, path, ref, tail=""):
+    def imported_nodes(self, path, ref, tail="", *, _depth=0, _visited=None):
         language = self.files[path].language
         files = self.file_targets(path, ref)
         if tail:
@@ -226,7 +238,7 @@ class Project:
                     for node in self.by_path[f]
                     if node.name == local and node.parent == self.file_nodes[f].id
                 ]
-            return [
+            direct = [
                 node
                 for f in files
                 for node in self.by_path[f]
@@ -234,6 +246,43 @@ class Project:
                 or node.name == name
                 and node.parent == self.file_nodes[f].id
             ]
+            if direct or language != "python" or _depth >= 3:
+                return direct
+            visited = set() if _visited is None else set(_visited)
+            head_name, _, rest_tail = name.partition(".")
+            reexported = []
+            for f in files:
+                visit_key = (f, name)
+                if visit_key in visited:
+                    continue
+                visited.add(visit_key)
+                # Follow explicit top-level re-exports (e.g. pkg/__init__.py: from .sub import Cls).
+                for imp in self.imports.get(f, ()):
+                    if imp.owner:
+                        continue
+                    if imp.alias == head_name:
+                        reexported.extend(
+                            self.imported_nodes(
+                                f, imp, rest_tail, _depth=_depth + 1, _visited=visited
+                            )
+                        )
+                # Also resolve submodule imports (e.g. from pkg import submod -> pkg/submod.py).
+                if not reexported:
+                    sub_files = self.modules.get(
+                        ("python", qualify(module_of(f, "python"), head_name)), ()
+                    )
+                    if sub_files and rest_tail:
+                        reexported.extend(
+                            node
+                            for sf in sub_files
+                            for node in self.by_path[sf]
+                            if node.qualified == qualify(module_of(sf, "python"), rest_tail)
+                            or node.name == rest_tail
+                            and node.parent == self.file_nodes[sf].id
+                        )
+                    elif sub_files:
+                        reexported.extend(self.file_nodes[sf] for sf in sub_files)
+            return reexported
         if files:
             return [self.file_nodes[f] for f in files]
         if language == "rust":
@@ -309,9 +358,9 @@ class Project:
         lineage = list(self.lineage(origin))
         head, dot, tail = name.partition(".")
         receiver = (
-            head == "self"
-            and language in {"python", "rust"}
-            or head == "Self"
+            head in {"self", "cls"}
+            and language == "python"
+            or head in {"self", "Self"}
             and language == "rust"
             or head == "this"
             and language in JS | {"java", "csharp"}
@@ -320,12 +369,34 @@ class Project:
             owners = [
                 node for node in lineage if node.kind in TYPES - {"module", "namespace"}
             ]
-            candidates = (
-                self.select(self.by_qualified[qualify(owners[0].qualified, tail)], ref)
-                if owners
-                else ()
+            if not owners:
+                return Binding((), "enclosing_type")
+            candidates = self.select(
+                self.by_qualified[qualify(owners[0].qualified, tail)], ref
             )
-            return Binding(candidates, "enclosing_type")
+            if candidates:
+                return Binding(candidates, "enclosing_type")
+            # Walk resolved INHERITS base classes / mixins breadth-first (nearest ancestor wins).
+            frontier = list(self.bases.get(owners[0].id, ()))
+            seen_bases = {owners[0].id}
+            explored = 0
+            while frontier and explored < 32:
+                next_frontier = []
+                level_hits = []
+                for base in frontier:
+                    if base.id in seen_bases:
+                        continue
+                    seen_bases.add(base.id)
+                    explored += 1
+                    level_hits.extend(
+                        self.by_qualified[qualify(base.qualified, tail)]
+                    )
+                    next_frontier.extend(self.bases.get(base.id, ()))
+                selected = self.select(level_hits, ref)
+                if selected:
+                    return Binding(selected, "inherited_type")
+                frontier = next_frontier
+            return Binding((), "enclosing_type")
         if not dot:
             for scope in lineage:
                 candidates = [

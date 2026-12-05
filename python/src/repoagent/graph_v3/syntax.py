@@ -468,7 +468,7 @@ def extract(path, raw, language):
                     if (
                         language == "python"
                         and position == 0
-                        and name == "self"
+                        and name in {"self", "cls"}
                         and declaration.kind in {"method", "async_method"}
                         and not static_method
                     ):

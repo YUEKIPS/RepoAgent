@@ -582,3 +582,66 @@ def test_batch1_explore_in_hop_vector_keywords_and_wider_window(tmp_path):
         inv.vector = StubVector()
         discover(inv, "核心钩子如何工作", ["BaseEngine", "run_hook"], "", use_vectors=True)
         assert seen_queries and "BaseEngine" in seen_queries[0][0] and "run_hook" in seen_queries[0][0]
+
+
+def test_batch2_bindings_mixin_inheritance_cls_and_init_reexport(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.index import build
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_b2"
+    (repo / "pkg" / "sub").mkdir(parents=True)
+    (repo / "pkg" / "sub" / "mixin.py").write_text(
+        "class RouteMixin:\n"
+        "    def add_route(self, path):\n"
+        "        return path\n\n"
+        "    @classmethod\n"
+        "    def default_prefix(cls):\n"
+        "        return '/api'\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "__init__.py").write_text(
+        "from .sub.mixin import RouteMixin\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "app.py").write_text(
+        "from pkg import RouteMixin\n\n"
+        "class App(RouteMixin):\n"
+        "    @classmethod\n"
+        "    def create(cls):\n"
+        "        return cls.default_prefix()\n\n"
+        "    def mount(self):\n"
+        "        return self.add_route('/v1')\n",
+        encoding="utf-8",
+    )
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with closing(Investigation(root, snap)) as inv:
+        mount_id = inv.find_definitions(name="mount", path="pkg/app.py")["items"][0]["symbol_id"]
+        create_id = inv.find_definitions(name="create", path="pkg/app.py")["items"][0]["symbol_id"]
+        app_id = inv.find_definitions(name="App", path="pkg/app.py")["items"][0]["symbol_id"]
+
+        # 1. App inherits RouteMixin across pkg/__init__.py re-export.
+        bases = inv.query_relations(app_id, direction="out", kinds=["INHERITS"])
+        assert any(n["name"] == "RouteMixin" and n["path"] == "pkg/sub/mixin.py" for n in bases["definitions"])
+
+        # 2. self.add_route() resolves to inherited RouteMixin.add_route.
+        mount_calls = inv.query_relations(mount_id, direction="out", kinds=["CALLS"])
+        assert any(n["name"] == "add_route" and n["path"] == "pkg/sub/mixin.py" for n in mount_calls["definitions"])
+
+        # 3. cls.default_prefix() resolves to inherited RouteMixin.default_prefix.
+        create_calls = inv.query_relations(create_id, direction="out", kinds=["CALLS"])
+        assert any(
+            n["name"] == "default_prefix" and n["path"] == "pkg/sub/mixin.py"
+            for n in create_calls["definitions"]
+        )

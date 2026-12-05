@@ -15,7 +15,7 @@ from .bindings import Project
 from .source import digest, open_readonly, publish, source_path
 from .syntax import FileFacts, extract, line_map, split_ranges
 
-INDEX_RULES = "graph-facts-4/structure-2/fts-1"
+INDEX_RULES = "graph-facts-5/structure-2/fts-1"
 SCHEMA = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE coverage (path TEXT PRIMARY KEY, language TEXT, state TEXT, chunks INTEGER);
