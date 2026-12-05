@@ -659,3 +659,22 @@ def test_graph_structured_markdown_with_code_and_tables_validates(prepared_graph
     assert "`checkout.py:5-7`" in result["answer"]
     assert "〔checkout.py:5–7〕" in result["answer"]
     assert "Branch Comparison" in report
+
+
+def test_limitations_render_as_separate_scope_notes():
+    from repoagent.execution.contracts import AnswerParagraph
+    from repoagent.graph_v3.answer import (
+        INSTRUCTION,
+        INSUFFICIENT_SOURCE,
+        render_answer_markdown,
+    )
+
+    citation = {"path": "a.py", "start_line": 3, "end_line": 4, "commit": "c" * 40}
+    paragraph = AnswerParagraph(paragraph_id="P1", markdown="Body.", evidence_ids=["E1"])
+    rendered = render_answer_markdown([paragraph], {"E1": citation}, ["Gap one.", "Gap two."], "local")
+    assert rendered == "Body.\n\n〔a.py:3–4〕\n\n> **Scope notes**\n> - Gap one.\n> - Gap two."
+    assert render_answer_markdown([paragraph], {"E1": citation}, [], "local") == "Body.\n\n〔a.py:3–4〕"
+    # Without paragraphs the limitation itself remains the visible message.
+    assert render_answer_markdown([], {}, [INSUFFICIENT_SOURCE], "local") == INSUFFICIENT_SOURCE
+    assert "framework conventions" in INSTRUCTION and "## Summary" in INSTRUCTION
+    assert "limitations: [] once core code is verified" in INSTRUCTION

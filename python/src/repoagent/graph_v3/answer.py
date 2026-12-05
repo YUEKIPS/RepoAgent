@@ -46,9 +46,9 @@ INSTRUCTION = (
     "Use find_text(output_mode=files, regex=true) for repo-wide sweeps, scope matches with path/language, and batch read_lines (up to 8 ranges). "
     "For architecture/rationale/build/docs questions, after core definitions/defaults/branches, use remaining budget to check peripheral callers/configs or 1-2 core tests (skip changelogs unless asked). "
     "Treat procedural_memory_guidance_not_source_evidence per usage_note as strategy only, never evidence. "
-    "Format: open P1 with a direct, constructive summary; structure P2+ concisely with `##` headings, bullets, inline `path/file.py:line` refs (short 2-4 line code or small table only when helpful), and supporting `evidence_ids` from host_control per paragraph. "
-    "Explain actual implementation/defaults/boundaries of every mentioned component; only note a distinction when source strictly contradicts a claim. "
-    "Follow host_control tools_enabled/retrieval_stop_reason/budgets (when tools_enabled=false, return JSON without calling tools); distinguish facts/inference/unknowns, put only material gaps in limitations, or use insufficient_evidence with empty paragraphs."
+    "Format: P1 directly states how the repo actually achieves what is asked; P2+ use `##` headings, bullets, inline `path/file.py:line` refs (short code/table only when helpful), with `evidence_ids` from host_control per paragraph; end with a brief `## Summary` of how the components relate. "
+    "Explain implementation/defaults/boundaries of every mentioned component. Without explicit wiring, consider framework conventions (theme/plugin/loader defaults) and say 'not explicitly configured here' rather than calling it unused. "
+    "Follow host_control tools_enabled/retrieval_stop_reason/budgets (when tools_enabled=false, return JSON without calling tools). limitations: [] once core code is verified; list only gaps that block a conclusion, in the answer's language, without internal index stats; use insufficient_evidence with empty paragraphs if unanswerable."
 )
 
 MODEL_TOOL_DESCRIPTIONS = {
@@ -181,7 +181,14 @@ def render_answer_markdown(paragraphs, citations, limitations, repository):
             url = source_link(repository, citation)
             references.append(f"[{label}]({url})" if url else f"〔{label}〕")
         sections.extend([paragraph.markdown, " · ".join(references)])
-    sections.extend(limitations)
+    if paragraphs and limitations:
+        # Keep scope caveats visually separate from the answer body instead of
+        # letting them read as the closing conclusion.
+        sections.append(
+            "> **Scope notes**\n" + "\n".join(f"> - {item}" for item in limitations)
+        )
+    else:
+        sections.extend(limitations)
     return "\n\n".join(sections) or INSUFFICIENT_SOURCE
 
 
