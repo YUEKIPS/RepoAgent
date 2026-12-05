@@ -50,12 +50,15 @@ SCHEMAS = {
         ),
     ),
     "find_text": (
-        "Find exact literal text matches in readable files.",
+        "Find literal or regex matches (or per-file counts via output_mode=files) in readable files.",
         object_schema(
             {
-                "text": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Literal text"},
+                "text": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Literal or regex"},
                 "path": PATH | {"description": "Dir/file scope"},
                 "language": LANGUAGE,
+                "regex": {"type": "boolean", "description": "Regex mode"},
+                "case_sensitive": {"type": "boolean", "description": "Default true"},
+                "output_mode": {"enum": ["matches", "files"], "description": "matches or files"},
                 **PAGE_FIELDS,
             },
             ("text",),
