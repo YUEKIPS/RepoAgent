@@ -169,7 +169,7 @@ def test_graph_answer_sources_and_follow_up(prepared_graph):
             )
             assert invalid["citation_validation"] == "partial"
             assert invalid["answer"].startswith("Observed text.\n\n〔long.txt:1〕\n\n")
-            assert "Unlinked." not in invalid["answer"] and "1 段内容" in invalid["answer"]
+            assert "Unlinked." not in invalid["answer"] and "Omitted 1 additional section(s)" in invalid["answer"]
             assert graph.previous_turns(1)[0]["answer"] == "Observed text.\n\n" + invalid["limitations"][0]
 
 
@@ -515,6 +515,21 @@ def test_decode_response_json_recovers_invalid_backslash_escapes():
     with pytest.raises(json.JSONDecodeError):
         decode_response_json('{"markdown": "unescaped "quote" here"}', recover_controls=True)
 
+    # 5. Leading markdown heading or wrapped fence around a single valid object recovers cleanly.
+    wrapped_heading = '## Answer\n\n{"answer_status": "answered", "paragraphs": [], "limitations": []}'
+    parsed_wrap, kind_wrap = decode_response_json(wrapped_heading, recover_controls=True)
+    assert kind_wrap == "json_wrapper_text" and parsed_wrap["answer_status"] == "answered"
+
+    wrapped_fence = 'Here is the JSON:\n```json\n{"answer_status": "answered"}\n```\n'
+    parsed_fence, kind_fence = decode_response_json(wrapped_fence, recover_controls=True)
+    assert kind_fence == "json_wrapper_text" and parsed_fence["answer_status"] == "answered"
+
+    # Multiple top-level objects or trailing prose MUST NOT be guessed/extracted.
+    with pytest.raises(json.JSONDecodeError):
+        decode_response_json('{"a": 1} extra {"b": 2}', recover_controls=True)
+    with pytest.raises(json.JSONDecodeError):
+        decode_response_json('## Answer\n\n{"a": 1}\ntrailing prose', recover_controls=True)
+
 
 def test_graph_no_tools_disobedience_falls_back_to_hard_tool_choice_none(prepared_graph, monkeypatch):
     """If the model ignores tools_enabled=false under prefix-preserving tool_choice='auto', retry once with tool_choice='none'."""
@@ -678,3 +693,52 @@ def test_limitations_render_as_separate_scope_notes():
     assert render_answer_markdown([], {}, [INSUFFICIENT_SOURCE], "local") == INSUFFICIENT_SOURCE
     assert "framework conventions" in INSTRUCTION and "## Summary" in INSTRUCTION
     assert "limitations: [] once core code is verified" in INSTRUCTION
+
+
+def test_recovered_answer_matches_question_language():
+    from repoagent.execution.contracts import AnswerParagraph, ParagraphAnswer
+    from repoagent.graph_v3.answer import (
+        INSUFFICIENT_SOURCE,
+        INSUFFICIENT_SOURCE_EN,
+        GraphAnswerTurn,
+    )
+
+    captured = {}
+
+    class StubTurn:
+        def __init__(self, question):
+            self.query = type("Q", (), {"question": question})()
+            self.partial = False
+
+        def publish(self, candidate, _visible):
+            captured["limitations"] = candidate.limitations
+            captured["status"] = candidate.answer_status
+            return candidate
+
+    original = ParagraphAnswer(
+        answer_status="answered",
+        paragraphs=[
+            AnswerParagraph(paragraph_id="P1", markdown="Kept.", evidence_ids=["E1"]),
+            AnswerParagraph(paragraph_id="P2", markdown="Dropped.", evidence_ids=[]),
+        ],
+        limitations=[],
+    )
+    en_turn = StubTurn("How does routing work?")
+    GraphAnswerTurn.recovered_answer(en_turn, original, {"P2": "missing_paragraph_evidence"}, {}, {})
+    assert captured["limitations"] == ["Omitted 1 additional section(s) lacking valid source evidence."]
+
+    en_empty = StubTurn("How does routing work?")
+    GraphAnswerTurn.recovered_answer(
+        en_empty, original, {"P1": "unknown_evidence_id", "P2": "missing_paragraph_evidence"}, {}, {}
+    )
+    assert captured["limitations"] == [INSUFFICIENT_SOURCE_EN]
+
+    zh_turn = StubTurn("路由是如何工作的？")
+    GraphAnswerTurn.recovered_answer(zh_turn, original, {"P2": "missing_paragraph_evidence"}, {}, {})
+    assert captured["limitations"] == ["另有 1 段内容因缺少有效源码证据而省略。"]
+
+    zh_empty = StubTurn("路由是如何工作的？")
+    GraphAnswerTurn.recovered_answer(
+        zh_empty, original, {"P1": "unknown_evidence_id", "P2": "missing_paragraph_evidence"}, {}, {}
+    )
+    assert captured["limitations"] == [INSUFFICIENT_SOURCE]

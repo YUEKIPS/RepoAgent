@@ -102,12 +102,11 @@ def build_payload(
     if request.procedural_memory:
         content["procedural_memory_guidance_not_source_evidence"] = {
             "usage_note": (
-                "Procedural memory hints (supplementary checklist only—NEVER source evidence): "
-                "1) Use scripts and trajectory_exemplar as optional workflow reminders (verification checks, static graph hops, scoped searches, batched reads); "
-                "NEVER let them suppress explore_behavior on open/unknown-entry questions or trigger premature stopping before all core definitions, branches, and callers are verified in source; "
-                "2) Check anti_patterns to avoid known detours or missed branches; "
-                "3) If the current repo layout differs or a probe misses, pivot immediately to equivalent tools; "
-                "4) Strict evidence boundary: never cite these entries or assume placeholder paths/symbols exist—all conclusions and evidence_ids must come solely from source snippets read in this turn."
+                "Procedural hints only (NEVER source evidence): "
+                "1) Use script/trajectory_exemplar as optional workflow reminders without suppressing explore_behavior or stopping before core defs/branches/callers are verified; "
+                "2) Check anti_patterns to avoid detours; "
+                "3) Pivot immediately if repo layout differs or a probe misses; "
+                "4) Never cite memory entries or assume placeholder names exist—cite only source read in this turn."
             ),
             "entries": request.procedural_memory,
         }

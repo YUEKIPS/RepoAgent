@@ -805,6 +805,7 @@ def test_prompt_and_tool_schema_upgrades_preserve_contracts():
             )
 
     assert "no symbol_id needed first" in MODEL_TOOL_DESCRIPTIONS["explore_behavior"]["use_when"]
+    assert "related_files" in SCHEMAS["explore_behavior"][0]
     assert "path+line" in MODEL_TOOL_DESCRIPTIONS["find_definitions"]["functionality"]
     assert "target_id" in MODEL_TOOL_DESCRIPTIONS["query_relations"]["functionality"]
     assert "up to 8" in MODEL_TOOL_DESCRIPTIONS["read_lines"]["functionality"]
