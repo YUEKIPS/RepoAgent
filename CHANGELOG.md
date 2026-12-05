@@ -6,7 +6,9 @@
 - **程序性记忆（MemP）全栈实现**：新增 `repoagent.graph_v3.memory` 包与 `repoagent memory` 子命令（`train / build / retrieve / list / inspect / export / import / stats / prune`），支持 `proceduralization`、`global / repo / layered` 作用域、反向因果轨迹裁剪、LLM 关键词提取（`--memory-llm-keywords`）与 KV Cache 前缀稳定注入。
 - **独立向量检索解耦**：引入原生 `sqlite-vec` 索引与可插拔 `LocalOnnxEmbedder`（原生兼容 `Qwen3-Embedding-0.6B-ONNX` / BGE / Nomic / E5）及在线 `OpenAICompatibleEmbedder`（`--memory-embed-config`），新增 `--memory-model-dir` 将 MemP 向量库与仓库纯图谱彻底解耦。
 - **证据引导更新与 `v6` 防漂移去领域化**：新增 `evidence_eval.py` 与 `memory train --reference-evidence` 确定性标量反馈；定参单条精准召回门控（`vector_min_score=0.48`、`second_entry_min_score=0.58`）与高相似修订门控（`adjust_min_score=0.56`），对 `global` 记忆实行脚本不可变防漂移与去领域化/反结论前锚定蒸馏；附带 52 条 0 泄露全局种子库 [config/memp-global-seed.json](config/memp-global-seed.json)。
-- **响应解析与健壮性增强**：新增零成本确定性 JSON 非法反斜杠转义修复（`models/response_json.py`），在连续 130 轮真实模型调用中实现 0 次 `invalid_model_response`；关闭 MemP 辅助 JSON 调用的 DeepSeek thinking 模式。
+- **响应解析与健壮性增强**：新增零成本确定性 JSON 非法反斜杠转义修复（`models/response_json.py`），在连续 175 轮真实模型调用中实现 0 次 `invalid_model_response`；关闭 MemP 辅助 JSON 调用的 DeepSeek thinking 模式。
+- **KV 前缀缓存保活与结构化 Markdown 输出（P0-v2 + P1）**：修复 `cache_context.py` 在 `cite_by_id` 无工具轮改写 `tool_choice="none"` 导致 DeepSeek KV 前缀缓存全线击穿的缺陷（默认保持 `tool_choice="auto"` 并在 `host_control` 显式写入 `tools_enabled=false` + `retrieval_stop_reason`，辅以单次违规回退 `tool_choice="none"` 兜底，终轮缓存命中率由 `66.9% → 95.2%`）；升级结构化 Markdown 回答规范与示例，保留完整宿主级 ID 引用校验。
+- **只读工具层增强（P2）**：`find_text` 新增 `regex`、`case_sensitive` 与文件级聚合 `output_mode="files"`；`read_lines` 批量预算扩至 `36 KB`（单段上限保持 `16 KB` 防大单行溢出）；`explore_behavior` 窗口扩至 `6 文件 / 180 行 / 24 KB` 并返回窗口外高分候选路径清单 `related_files`。
 
 # v1.2.0-rc.1（2026-12-02）
 
