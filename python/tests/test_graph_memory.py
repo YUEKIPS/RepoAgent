@@ -1783,3 +1783,152 @@ def test_evidence_guided_memp_update_and_second_entry_gate(tmp_path, prepared_gr
         )
         assert hf_out["grade"] == "PASS_WITH_FRICTION"
         assert any(a.get("action") == "add" for a in hf_out["actions"])
+
+
+
+def test_v6_anti_drift_adjust_gate_and_dedomain_prompts(tmp_path):
+    from repoagent.graph_v3.memory.builder import BUILD_SYSTEM
+    from repoagent.graph_v3.memory.updater import ADJUST_SYSTEM
+
+    cfg = MemoryConfig(mode="proceduralization", scope="global", update="adjustment")
+    assert cfg.adjust_min_score == 0.56
+    assert cfg.dedup_threshold == 0.74
+    assert "de-domainization" in BUILD_SYSTEM
+    assert "confirm no X exists" in BUILD_SYSTEM
+    assert "anti-drift" in ADJUST_SYSTEM
+
+    with MemoryStore(tmp_path / "v6_guard.sqlite3") as store:
+        orig_script = [
+            "Open with explore_behavior on packaging metadata to locate dependency declarations.",
+            "Batch read_lines over manifest and build config files to verify version bounds.",
+        ]
+        g_entry = store.save_entry(
+            MemoryEntry(
+                memory_id="mem_dep_global",
+                scope="global",
+                task_type="location",
+                title="Locating conditional dependency and packaging metadata rules",
+                key_facts=["dependency rules", "packaging metadata"],
+                script=orig_script,
+            )
+        )
+        r_entry = store.save_entry(
+            MemoryEntry(
+                memory_id="mem_dep_repo",
+                scope="repo",
+                repo_key="org/demo",
+                task_type="location",
+                title="Repo packaging layout",
+                key_facts=["packaging layout"],
+                script=["Read pyproject.toml"],
+            )
+        )
+
+        # 1. Borderline recall (avefact=0.49 < 0.56 even when blended score=0.69) must NOT trigger adjust.
+        drifting_llm = ScriptedMemoryLLM(
+            [
+                {
+                    "revisions": [
+                        {
+                            "memory_id": g_entry.memory_id,
+                            "reason": "drifted into cache-clear domain",
+                            "script": ["Inspect cache-clear metadata invalidation in package manager."],
+                            "add_anti_pattern": "Scope find_text to <module_dir> before reading lines.",
+                        }
+                    ]
+                }
+            ],
+            model_id="reflector-v6",
+        )
+        updater = MemoryUpdater(store, embedder=FakeEmbedder(), llm=drifting_llm)
+        borderline_traj = TurnTrajectory(
+            session_id="s-v6",
+            turn_id="t-borderline",
+            repo_key="org/other",
+            snapshot_id="snap",
+            commit="a" * 40,
+            question="Why does package manager clear cache conditionally?",
+            model_id="m1",
+            recalled_memories=[
+                {
+                    "memory_id": g_entry.memory_id,
+                    "score": 0.69,
+                    "avefact_score": 0.49,
+                    "scope": "global",
+                }
+            ],
+            execution_status="SUCCEEDED",
+            answer_status="answered",
+            citation_validation="complete",
+            repair_rounds=1,
+            tool_calls=6,
+            task_type="exception",
+        )
+        out_border = updater.process_trajectory(borderline_traj, config=cfg)
+        assert out_border["actions"] == []
+        still_v1 = store.get_entry(g_entry.memory_id)
+        assert still_v1 is not None and still_v1.version == 1
+        assert still_v1.stats.hits == 1
+        assert still_v1.script == orig_script
+
+        # 2. High-match recall (avefact=0.60 >= 0.56) triggers adjust on global entry,
+        #    MUST preserve original script immutably and ONLY append clean anti_pattern!
+        high_match_traj = borderline_traj.model_copy(
+            update={
+                "turn_id": "t-highmatch",
+                "recalled_memories": [
+                    {
+                        "memory_id": g_entry.memory_id,
+                        "score": 0.75,
+                        "avefact_score": 0.60,
+                        "scope": "global",
+                    }
+                ],
+            }
+        )
+        out_high = updater.process_trajectory(high_match_traj, config=cfg)
+        assert len(out_high["actions"]) == 1
+        assert out_high["actions"][0]["action"] == "adjust"
+        revised_g = store.get_entry(g_entry.memory_id)
+        assert revised_g is not None and revised_g.version == 2
+        assert revised_g.script == orig_script
+        assert revised_g.anti_patterns == ["Scope find_text to <module_dir> before reading lines."]
+
+        # 3. Same-repo entry still allows concrete script refinement on high-match adjust.
+        repo_llm = ScriptedMemoryLLM(
+            [
+                {
+                    "revisions": [
+                        {
+                            "memory_id": r_entry.memory_id,
+                            "reason": "add setup.cfg step",
+                            "script": ["Read pyproject.toml and setup.cfg"],
+                            "add_anti_pattern": "Batch read both packaging manifests together.",
+                        }
+                    ]
+                }
+            ],
+            model_id="reflector-v6",
+        )
+        repo_updater = MemoryUpdater(store, embedder=FakeEmbedder(), llm=repo_llm)
+        repo_traj = borderline_traj.model_copy(
+            update={
+                "turn_id": "t-repo",
+                "repo_key": "org/demo",
+                "recalled_memories": [
+                    {
+                        "memory_id": r_entry.memory_id,
+                        "score": 0.80,
+                        "avefact_score": 0.65,
+                        "scope": "repo",
+                    }
+                ],
+            }
+        )
+        repo_updater.process_trajectory(
+            repo_traj,
+            config=MemoryConfig(mode="proceduralization", scope="repo", update="adjustment"),
+        )
+        revised_r = store.get_entry(r_entry.memory_id)
+        assert revised_r is not None and revised_r.version == 2
+        assert revised_r.script == ["Read pyproject.toml and setup.cfg"]

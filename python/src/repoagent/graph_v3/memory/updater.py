@@ -31,8 +31,10 @@ ADJUST_SYSTEM = (
     "instead prescribe scoping by path/language, batching read_lines, verifying exact definition line anchors before citing, and switching tools after an empty hit. "
     "When optional anonymized evidence_feedback is present: treat 'missed_core_evidence' as under-exploration/premature stopping (strengthen cross-module verification, explore_behavior, and query_relations rather than restricting steps), "
     "and treat 'low_evidence_precision' / 'slow_core_discovery' / 'high_wasted_calls' as unfocused wandering (strengthen explore_behavior opening, scoped find_text, and batched read_lines). "
-    "Strict abstraction for scope=='global' memories: NEVER include repository names, file paths, line numbers, symbol_ids, evidence IDs, "
-    "OR repo-specific class/method/function/parameter names (replace concrete names with <target_class>, <target_method>, <flag_param>, <module_dir>). "
+    "Strict abstraction & anti-drift for scope=='global' memories: NEVER include repository names, file paths, line numbers, symbol_ids, evidence IDs, "
+    "repo-specific class/method/function/parameter names, OR source-domain nouns from the failing question (such as cache-clear, builder, stub plugin, mock registry, raster, SQL dialect). "
+    "NEVER overwrite a global memory's core topic with the failing question's domain or bake negative conclusions ('confirm no X exists') into scripts or anti_patterns; "
+    "keep the original global script topic intact and focus on adding ONE strictly domain-agnostic, tool/argument-level anti_pattern. "
     "For scope=='repo' memories, concrete relative file paths and symbol names from this repository may be kept (still NEVER line numbers, symbol_ids, or evidence IDs). "
     'Return JSON only (write ALL text strictly in concise English): {"revisions":[{"memory_id":"...","reason":"...","script":["..."],'
     '"add_anti_pattern":"..."}]}'
@@ -271,18 +273,23 @@ class MemoryUpdater:
             and recalled_entries
             and effective_grade in {"FAIL", "PASS_WITH_FRICTION"}
         ):
-            score_by_id = {
-                str(item.get("memory_id")): float(item["score"])
-                for item in trajectory.recalled_memories
-                if isinstance(item, dict) and item.get("memory_id") and "score" in item
-            }
+            match_score_by_id: dict[str, float] = {}
+            for item in trajectory.recalled_memories:
+                if not isinstance(item, dict) or not item.get("memory_id"):
+                    continue
+                mid = str(item["memory_id"])
+                if item.get("avefact_score") is not None:
+                    match_score_by_id[mid] = float(item["avefact_score"])
+                elif item.get("score") is not None:
+                    match_score_by_id[mid] = float(item["score"])
+            min_adjust = max(config.vector_min_score, config.adjust_min_score)
             active_recalled = [
                 e
                 for e in updated_recalled
                 if e.status == "active"
                 and (
-                    e.memory_id not in score_by_id
-                    or score_by_id[e.memory_id] >= config.vector_min_score
+                    e.memory_id not in match_score_by_id
+                    or match_score_by_id[e.memory_id] >= min_adjust
                 )
             ]
             if active_recalled:
@@ -407,16 +414,23 @@ class MemoryUpdater:
             if target is None:
                 continue
             before = target.model_dump(mode="json")
-            new_script = [
-                str(s).strip()
-                for s in (plan.get("script") or target.script)
-                if str(s).strip()
-            ][:6] or target.script
+            # For global memories, preserve the original script to structurally prevent cross-topic
+            # domain drift during adjustment; refine via strictly tool-level anti_patterns instead.
+            if target.scope == "global":
+                new_script = list(target.script)
+            else:
+                new_script = [
+                    str(s).strip()
+                    for s in (plan.get("script") or target.script)
+                    if str(s).strip()
+                ][:6] or target.script
             anti = list(target.anti_patterns)
             added_anti = str(plan.get("add_anti_pattern", "")).strip()
             if added_anti and added_anti not in anti:
                 anti.append(added_anti)
             anti = anti[-config.max_anti_patterns :]
+            if target.scope == "global" and anti == target.anti_patterns:
+                continue
             revised = desensitize_entry(
                 target.model_copy(
                     update={
