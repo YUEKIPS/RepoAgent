@@ -121,7 +121,12 @@ def render(payload, request, continuations, previous, policy):
             query_frame["procedural_memory_guidance_not_source_evidence"] = procedural
         if not tools_enabled and previous.get("wire_tools"):
             payload["tools"] = previous["wire_tools"]
-            payload["tool_choice"] = "none"
+            # Keep wire template stable (tool_choice="auto") by default so providers
+            # such as DeepSeek do not re-render the tool header and bust the KV prefix.
+            # Only set tool_choice="none" when force_no_tools is explicitly requested
+            # as a hard fallback; latest host_control and GraphAnswerTurn still forbid
+            # tool execution whenever tools_enabled is false.
+            payload["tool_choice"] = "none" if request.force_no_tools else "auto"
         can_preserve = True
     # A continuation prefix is rebased only by explicit compaction. Rebuild then.
     old = previous.get("continuations", [])

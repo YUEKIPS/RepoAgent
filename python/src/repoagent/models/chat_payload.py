@@ -48,9 +48,14 @@ def build_payload(
         "paragraphs": [
             {
                 "paragraph_id": "P1",
-                "markdown": "Before creating an order, the caller computes the decremented stock and returns immediately without persisting the updated inventory.",
+                "markdown": "`create_order()` (`orders/service.py:42`) computes decremented stock in memory and returns an `OrderDraft` without persisting inventory.",
+                "evidence_ids": ["E1"],
+            },
+            {
+                "paragraph_id": "P2",
+                "markdown": "## Execution Flow\n\n- `orders/service.py:44`: returns `OrderDraft(remaining=item.stock - qty)` (`persist=False` by default).\n- `orders/inventory.py:18`: `commit_stock()` handles persistence separately.",
                 "evidence_ids": ["E1", "E2"],
-            }
+            },
         ],
         "limitations": [],
     }

@@ -402,7 +402,13 @@ def test_graph_id_protocol_with_local_provider_responses(prepared_graph, monkeyp
         assert all(isinstance(value, str) and value.strip() for value in guidance.values())
     for before, after in zip(wires, wires[1:]):
         assert after["messages"][:len(before["messages"])] == before["messages"]
-    assert wires[-1]["tool_choice"] == "none"
+    # Keep wire template stable (tool_choice="auto") on no-tools synthesis rounds
+    # so DeepSeek/provider KV prefix caches are preserved while host_control forbids tools.
+    assert wires[-1]["tool_choice"] == "auto"
+    assert wires[-1]["tools"] == wires[0]["tools"]
+    final_control = json.loads(wires[-1]["messages"][-1]["content"])["host_control"]
+    assert final_control["tools_enabled"] is False
+    assert final_control["retrieval_stop_reason"] is not None
     tool_message = next(m for m in wires[1]["messages"] if m["role"] == "tool")
     assert tool_message["tool_call_id"] == "read-1"
     assert json.loads(tool_message["content"])["result"]["items"][0]["evidence_ids"] == ["E1"]
@@ -508,3 +514,148 @@ def test_decode_response_json_recovers_invalid_backslash_escapes():
         decode_response_json(r'{"markdown": "unterminated \d+', recover_controls=True)
     with pytest.raises(json.JSONDecodeError):
         decode_response_json('{"markdown": "unescaped "quote" here"}', recover_controls=True)
+
+
+def test_graph_no_tools_disobedience_falls_back_to_hard_tool_choice_none(prepared_graph, monkeypatch):
+    """If the model ignores tools_enabled=false under prefix-preserving tool_choice='auto', retry once with tool_choice='none'."""
+    root, snapshot, _ = prepared_graph
+    wires = []
+
+    class InlineTransport:
+        def run(self, coroutine):
+            try:
+                coroutine.send(None)
+            except StopIteration as done:
+                return done.value
+            finally:
+                coroutine.close()
+            raise AssertionError("stub must complete synchronously")
+
+        def close(self):
+            pass
+
+    def begin(adapter):
+        adapter._transport = InlineTransport()
+
+    async def send(adapter, payload, timeout, cancelled, on_delta=None):
+        wires.append(payload)
+        if len(wires) == 1:
+            provider = response(
+                calls=[
+                    {
+                        "id": "read-1",
+                        "type": "function",
+                        "function": {
+                            "name": "read_lines",
+                            "arguments": json.dumps(
+                                {"ranges": [{"path": "auth.py", "start_line": 2, "end_line": 2}]}
+                            ),
+                        },
+                    }
+                ],
+                finish="tool_calls",
+            )
+        elif len(wires) == 2:
+            # Disobey tools_enabled=false on tool_call_budget_exhausted round
+            provider = response(
+                calls=[
+                    {
+                        "id": "read-disobey",
+                        "type": "function",
+                        "function": {
+                            "name": "read_lines",
+                            "arguments": json.dumps(
+                                {"ranges": [{"path": "auth.py", "start_line": 1, "end_line": 2}]}
+                            ),
+                        },
+                    }
+                ],
+                finish="tool_calls",
+            )
+        else:
+            provider = response(json.dumps(reply("E1", "## Summary\n\nVerified at `auth.py:2`.")))
+        completion = provider.json()
+        completion["id"] = f"offline-fallback-{len(wires)}"
+        return ChatCompletion.model_validate(completion)
+
+    monkeypatch.setattr(ChatCompletionsAdapter, "begin_transport", begin)
+    monkeypatch.setattr(ChatCompletionsAdapter, "_send", send)
+    model = ModelSession(
+        ChatCompletionsAdapter(model_config(), api_key="offline-test-key"),
+        UsageStore(root / "usage-fallback.sqlite3"),
+    )
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "fallback")) as session,
+    ):
+        result = GraphAnswers(session).ask(
+            "Check auth.py",
+            model,
+            Limits(max_tool_calls=1, max_model_requests=4),
+        )
+    assert result["execution_status"] == "SUCCEEDED", result
+    assert len(wires) == 3
+    # Round 1 (tools enabled) & Round 2 (tools_enabled=false, prefix-preserving) both use tool_choice="auto"
+    assert wires[0]["tool_choice"] == "auto"
+    assert wires[1]["tool_choice"] == "auto"
+    r2_ctrl = json.loads(wires[1]["messages"][-1]["content"])["host_control"]
+    assert r2_ctrl["tools_enabled"] is False
+    assert r2_ctrl["retrieval_stop_reason"] == "tool_call_budget_exhausted_answer_now"
+    # Round 3 (fallback retry after disobedience) enforces hard tool_choice="none"
+    assert wires[2]["tool_choice"] == "none"
+    r3_ctrl = json.loads(wires[2]["messages"][-1]["content"])["host_control"]
+    assert r3_ctrl["tools_enabled"] is False
+    assert r3_ctrl["previous_failure_summary"][0]["validation_errors"] == [
+        "tool_call_when_tools_disabled"
+    ]
+    assert result["citations"][0]["path"] == "auth.py"
+
+
+def test_graph_structured_markdown_with_code_and_tables_validates(prepared_graph):
+    root, snapshot, _ = prepared_graph
+    structured = {
+        "kind": "paragraph_answer",
+        "paragraph_answer": {
+            "answer_status": "answered",
+            "paragraphs": [
+                {
+                    "paragraph_id": "P1",
+                    "markdown": "Direct summary: `checkout.py:5-7` raises on insufficient stock.",
+                    "evidence_ids": ["E1"],
+                },
+                {
+                    "paragraph_id": "P2",
+                    "markdown": (
+                        "## Branch Comparison\n\n"
+                        "| Condition | Behavior | Location |\n"
+                        "| --- | --- | --- |\n"
+                        "| Stock too low | Raises error | `checkout.py:5-7` |\n\n"
+                        "```python\n"
+                        "if stock < count:\n"
+                        "    raise ValueError('库存不足')\n"
+                        "```"
+                    ),
+                    "evidence_ids": ["E1"],
+                },
+            ],
+            "limitations": [],
+        },
+    }
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "structured")) as session,
+    ):
+        graph = GraphAnswers(session)
+        result = graph.ask(
+            "How does checkout validate stock?",
+            ScriptedModel([read("r1", "checkout.py", 5, 7), structured]),
+        )
+        report = render_report(graph, result)
+    assert result["execution_status"] == "SUCCEEDED", result
+    assert result["citation_validation"] == "complete"
+    assert "## Branch Comparison" in result["answer"]
+    assert "| Condition | Behavior | Location |" in result["answer"]
+    assert "```python" in result["answer"]
+    assert "`checkout.py:5-7`" in result["answer"]
+    assert "〔checkout.py:5–7〕" in result["answer"]
+    assert "Branch Comparison" in report

@@ -43,11 +43,12 @@ INSTRUCTION = (
     "Reuse read source and inspect only answer-relevant gaps; truncated snippets support visible text. "
     "Strategy: for unknown entry points or cross-file flows, start with explore_behavior (only question required) or list_files; "
     "for callers, inheritance, or dependencies, get symbol_id via find_definitions (name/path/path+line) then immediately call query_relations (out=callees/base classes, in=callers/subclasses) before batching read_lines—never skip the graph to scan files blindly. "
-    "Scope find_text with path/language; batch read_lines (up to 8 ranges); skip docs/changelog unless asked. "
+    "Scope find_text with path/language; batch read_lines (up to 8 ranges); skip changelog/docs unless asked or source search finds no implementation. "
     "Stop once definitions/defaults/branches/exceptions are verified. "
     "Treat procedural_memory_guidance_not_source_evidence per usage_note as strategy only, never source evidence. "
-    "Answer directly first, then coherent Markdown in P1, P2... paragraphs with supporting evidence_ids from latest host_control. "
-    "Name files/symbols in prose (host renders lines/links). Follow latest host_control tools_enabled/budgets; distinguish facts/inference/unknowns, put gaps in limitations, or use insufficient_evidence with empty paragraphs."
+    "Format: open P1 with a direct, constructive summary answering the question; then organize P2, P3... concisely with `##` headings, bullet lists, and exact inline `path/file.py:line` refs (add a 2-4 line code excerpt or small table only when it clearly aids understanding), attaching supporting `evidence_ids` from latest host_control to every paragraph. "
+    "Always explain the actual implementation, defaults, and boundaries of every component/mechanism mentioned in the question; only note a distinction when source strictly contradicts a claim. "
+    "Follow host_control tools_enabled/retrieval_stop_reason/budgets (when tools_enabled=false, return JSON without calling tools); distinguish facts/inference/unknowns, put only material answer-affecting gaps in limitations, or use insufficient_evidence with empty paragraphs."
 )
 
 MODEL_TOOL_DESCRIPTIONS = {
@@ -139,6 +140,11 @@ FORMAT_INSTRUCTION = (
     "JSON 对象，包括 answer_status、paragraphs 和 limitations。"
     "每段填写 paragraph_id、markdown 和当前可引用的 evidence_ids。有局部修复要求时沿用其段落规则。"
     "注意 JSON 转义：正则与路径中的反斜杠请双写为 \\\\，字符串内双引号请转义为 \\\"。"
+)
+
+NO_TOOLS_INSTRUCTION = (
+    "Tools are disabled for this round (tools_enabled=false). Do NOT emit tool calls; "
+    "return the final JSON answer object directly using only the source evidence already read."
 )
 
 
@@ -566,10 +572,24 @@ class GraphAnswerTurn:
         initial_issues = {}
         format_notice = None
         format_retried = False
+        hard_no_tools = False
         while True:
             budget = self.limits.max_model_requests - model.usage.model_requests
             tools_left = self.limits.remaining_tool_calls(len(self.observations))
-            allow_tools = budget > 1 and tools_left != 0 and format_notice is None
+            allow_tools = (
+                budget > 1
+                and tools_left != 0
+                and format_notice is None
+                and not hard_no_tools
+            )
+            stop_reason = None
+            if not allow_tools:
+                if format_notice is not None:
+                    stop_reason = "format_repair_answer_only"
+                elif tools_left == 0:
+                    stop_reason = "tool_call_budget_exhausted_answer_now"
+                else:
+                    stop_reason = "final_model_request_answer_now"
             feedback = None
             if original is not None:
                 feedback = {
@@ -581,9 +601,31 @@ class GraphAnswerTurn:
                 }
             try:
                 response, visible = self.request(
-                    model, allow_tools=allow_tools, feedback=feedback, format_notice=format_notice
+                    model,
+                    allow_tools=allow_tools,
+                    feedback=feedback,
+                    format_notice=format_notice,
+                    hard_no_tools=hard_no_tools,
+                    stop_reason=stop_reason,
                 )
             except ModelServiceError as error:
+                if (
+                    error.code == "unexpected_model_response"
+                    and not allow_tools
+                    and not hard_no_tools
+                    and model.usage.model_requests < self.limits.max_model_requests
+                ):
+                    try:
+                        model.ensure_healthy()
+                    except ModelServiceError:
+                        raise error from None
+                    hard_no_tools = True
+                    self.format_retries += 1
+                    format_notice = {
+                        "instruction": NO_TOOLS_INSTRUCTION,
+                        "validation_errors": ["tool_call_when_tools_disabled"],
+                    }
+                    continue
                 invalid_format = (
                     error.code == "invalid_model_response"
                     and error.record is not None
@@ -607,7 +649,7 @@ class GraphAnswerTurn:
                     continue
                 if original is None or not (invalid_format or error.code in {
                     "context_window", "input_estimate", "output_tokens", "request_timeout",
-                    "model_output_truncated",
+                    "model_output_truncated", "unexpected_model_response",
                 }):
                     raise
                 return self.recovered_answer(original, initial_issues, {}, initial_view)
@@ -718,7 +760,16 @@ class GraphAnswerTurn:
         validate_citations(answer, list(visible.values()))
         return answer
 
-    def request(self, model, *, allow_tools, feedback, format_notice):
+    def request(
+        self,
+        model,
+        *,
+        allow_tools,
+        feedback,
+        format_notice,
+        hard_no_tools=False,
+        stop_reason=None,
+    ):
         schemas = self.schemas if allow_tools else []
         while True:
             request = ModelRequest(
@@ -731,7 +782,8 @@ class GraphAnswerTurn:
                 observations=self.observations[self.observation_start:],
                 omitted_observations=self.observation_start,
                 available_tools=schemas,
-                force_no_tools=not schemas,
+                force_no_tools=hard_no_tools,
+                retrieval_stop_reason=stop_reason,
                 session_messages=self.previous,
                 procedural_memory=self.procedural_memory,
                 observation_notes=[format_notice] if format_notice is not None else [],
