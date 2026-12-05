@@ -31,7 +31,52 @@ $snapshot = (& $cli prepare ./example-repository --ref HEAD | ConvertFrom-Json).
 & $cli citation $snapshot 1 --session audit
 ```
 
-图谱数据默认保存在 `.repoagent-graph-v3/`。向量检索需要安装 `./python[graph-vectors]`，准备对应的本地 E5 ONNX 模型及分词器，并在构建时指定 `--model-dir` 和 `build --vectors`。查询时使用同一模型目录。
+图谱数据默认保存在 `.repoagent-graph-v3/`。仓库代码侧默认仅使用静态图谱 + BM25（零代码向量）；如需为代码仓库本身启用向量检索，可安装 `./python[graph-vectors]` 并在构建与查询时指定 `--model-dir` 及 `build --vectors`。常用进阶参数：
+
+- `--max-tool-calls N`：覆盖单轮最大工具调用预算（默认 `20`）；
+- `--prompt-profile v2|legacy`：切换新版英文主提示词（默认 `v2`）或旧版兼容提示词。
+
+## 程序性记忆（MemP）
+
+MemP（Procedural Memory）用于沉淀并复用跨仓库的高质量源码调查策略与工具避坑经验（`anti_patterns`），**与仓库代码向量完全解耦**：可保持仓库纯图谱索引，仅对程序性记忆启用独立的本地 ONNX 向量模型或在线 Embedding 接口。
+
+### 1. 开箱导入预训练全局种子库（52 条，0 仓库泄露）
+
+项目内置了 52 条经去领域化与防漂移校验的跨仓全局程序性记忆种子 [config/memp-global-seed.json](config/memp-global-seed.json)，导入即可在 `ask` 或 `web` 中启用：
+
+```powershell
+# 1. 导入内置全局种子库到默认记忆库
+& $cli memory import --input config/memp-global-seed.json
+
+# 2. 查看已导入条目与统计
+& $cli memory list --scope global
+& $cli memory stats
+
+# 3. 使用本地 ONNX 向量模型（如 Qwen3-Embedding-0.6B-ONNX / BGE / Nomic / E5）检索并问答
+& $cli ask $snapshot 'How does request middleware ordering work?' `
+  --session audit --model-config config/model.json --env-file .env `
+  --memory-mode proceduralization --memory-scope global --memory-llm-keywords `
+  --memory-model-dir ./models/qwen3-embedding-0.6b-onnx
+```
+
+如果不使用本地 ONNX 模型，也可以复制 [config/embed-openai.example.json](config/embed-openai.example.json) 配置 OpenAI 兼容 `/v1/embeddings` 服务，并将 `--memory-model-dir` 替换为 `--memory-embed-config config/embed.json`。启用本地 ONNX 向量检索需安装 `./python[graph-vectors]`（含 `sqlite-vec`、`onnxruntime`、`numpy`）。
+
+### 2. 训练、维护与导出
+
+```powershell
+# 批量增量训练（支持可选 --reference-evidence 接入确定性轨迹证据反馈）
+& $cli memory train $snapshot ./questions.jsonl --session train-run `
+  --model-config config/model.json --env-file .env `
+  --memory-mode proceduralization --memory-scope global --memory-update adjustment `
+  --memory-llm-keywords --memory-model-dir ./models/qwen3-embedding-0.6b-onnx
+
+# 查看单条记忆详情 / 导出 / 清理低效条目
+& $cli memory inspect <memory_id>
+& $cli memory export --scope global --status all --output my-memp.json
+& $cli memory prune --dry-run
+```
+
+> 说明：程序性记忆仅作为调查工作流提示（不作为源码证据，严禁直接引用）；`global` 记忆在调整更新时受 `adjust_min_score=0.56` 语义门控保护并保持原脚本不可变，仅追加去领域化工具级 `anti_patterns` 以防跨仓漂移。
 
 ## Web 服务
 
@@ -175,12 +220,14 @@ GitHub 令牌和模型密钥应分别配置。令牌不会将产品的访问范�
 ├─ .env.example
 ├─ config/
 │  ├─ deepseek-model.example.json
-│  └─ extensions.example.json
+│  ├─ embed-openai.example.json
+│  ├─ extensions.example.json
+│  └─ memp-global-seed.json
 ├─ examples/offline.json
 └─ python/
    ├─ pyproject.toml
    └─ src/repoagent/
-      ├─ graph_v3/     # 固定提交、图谱工具与段落引用
+      ├─ graph_v3/     # 固定提交、图谱工具、段落引用与 memory/（MemP）
       ├─ web/          # 本地页面与接口
       ├─ execution/    # Agent 执行、会话、上下文、证据与发布
       ├─ repositories/ # GitHub 来源与缓存

@@ -4,6 +4,7 @@ from contextlib import closing
 from struct import pack
 
 import pytest
+
 from repoagent.graph_v3.bindings import Project
 from repoagent.graph_v3.explore import MAX_BYTES
 from repoagent.graph_v3.index import build, json_text, metadata

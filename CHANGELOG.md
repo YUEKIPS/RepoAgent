@@ -1,3 +1,13 @@
+# feat/graph-v3-memp（2026-12-05，基于 v1.2.0-rc.1）
+
+将 CLI 与 Web 主链路统一切换至 `graph_v3`，完整集成可选程序性记忆（MemP），并补充防漂移更新与确定性解析容错：
+
+- **主链路统一与瘦身**：`repoagent` 主命令与 `repoagent.web` 均切至 `graph_v3` 驱动，清理 34 个旧版遗留模块；统一英文 `v2` 主提示词与 `find_definitions → query_relations` 显式衔接引导，新增 `--prompt-profile v2|legacy` 与 `--max-tool-calls` 参数透传。
+- **程序性记忆（MemP）全栈实现**：新增 `repoagent.graph_v3.memory` 包与 `repoagent memory` 子命令（`train / build / retrieve / list / inspect / export / import / stats / prune`），支持 `proceduralization`、`global / repo / layered` 作用域、反向因果轨迹裁剪、LLM 关键词提取（`--memory-llm-keywords`）与 KV Cache 前缀稳定注入。
+- **独立向量检索解耦**：引入原生 `sqlite-vec` 索引与可插拔 `LocalOnnxEmbedder`（原生兼容 `Qwen3-Embedding-0.6B-ONNX` / BGE / Nomic / E5）及在线 `OpenAICompatibleEmbedder`（`--memory-embed-config`），新增 `--memory-model-dir` 将 MemP 向量库与仓库纯图谱彻底解耦。
+- **证据引导更新与 `v6` 防漂移去领域化**：新增 `evidence_eval.py` 与 `memory train --reference-evidence` 确定性标量反馈；定参单条精准召回门控（`vector_min_score=0.48`、`second_entry_min_score=0.58`）与高相似修订门控（`adjust_min_score=0.56`），对 `global` 记忆实行脚本不可变防漂移与去领域化/反结论前锚定蒸馏；附带 52 条 0 泄露全局种子库 [config/memp-global-seed.json](config/memp-global-seed.json)。
+- **响应解析与健壮性增强**：新增零成本确定性 JSON 非法反斜杠转义修复（`models/response_json.py`），在连续 130 轮真实模型调用中实现 0 次 `invalid_model_response`；关闭 MemP 辅助 JSON 调用的 DeepSeek thinking 模式。
+
 # v1.2.0-rc.1（2026-12-02）
 
 本候选沿用图谱 v3.8 的实现，按公开产品版本线重新编号。评测所用源码提交和 wheel 摘要见 [评测基线](SNAPSHOT.json)。
