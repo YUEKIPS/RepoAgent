@@ -5,23 +5,21 @@ import json
 from pydantic import ValidationError
 
 from repoagent.execution.contracts import (
-    CitationPatch,
-    ContentReview,
     ModelCallRecord,
     ModelResponse,
     ParagraphAnswer,
-    Plan,
-    SummaryResult,
     ToolCall,
-    WireAnswer,
-    materialize_answer,
 )
-from repoagent.execution.delivery.repair import is_citation_patch
 from repoagent.models.base import CallOutcome, ModelServiceError
 from repoagent.models.response_json import (
     decode_response_json,
     encode_json,
     syntax_diagnostic,
+)
+from repoagent.models.response_markup import (
+    MarkupSyntaxError,
+    decode_response_markup,
+    looks_like_markup,
 )
 
 
@@ -128,10 +126,14 @@ def decode_chat_completion(result, request, record, config, native_thinking):
                 try:
                     arguments = json.loads(item.function.arguments)
                 except (json.JSONDecodeError, TypeError):
-                    # 无法构造受校验的工具观测，不能伪造tool消息后继续思考链。
+                    # 无法构造受校验的工具观测，不能把悬空的 tool_calls 追加进思考链。
+                    protocol_state = None
                     raise ModelServiceError(
                         code="invalid_model_tool_arguments"
                     ) from None
+                if not isinstance(arguments, dict):
+                    protocol_state = None
+                    raise ModelServiceError(code="invalid_model_tool_arguments")
                 calls.append(
                     ToolCall(
                         call_id=item.id,
@@ -146,44 +148,24 @@ def decode_chat_completion(result, request, record, config, native_thinking):
             )
         if choice.finish_reason != "stop" or not message.content:
             raise ModelServiceError(code="empty_model_response")
-        raw, normalized = decode_response_json(
-            message.content,
-            recover_controls=request.stage in {"act", "answer"} and not is_citation_patch(request.repair_feedback),
-        )
-        if normalized:
-            record.response_recovery = "json_string_control_characters"
-        # 只接受当前直接对象；内部响应类型不属于模型线格式。
-        if is_citation_patch(request.repair_feedback):
-            response = ModelResponse(kind="citation_patch", citation_patch=CitationPatch.model_validate(raw))
-            record.response_shape = "citation_patch_object"
-        elif request.stage == "summary":
-            response = ModelResponse(kind="summary", summary=SummaryResult.model_validate(raw))
-            record.response_shape = "summary_object"
-        elif request.stage == "plan":
-            response = ModelResponse(kind="plan", plan=Plan.model_validate(raw))
-            record.response_shape = "plan_object"
-        elif request.cite_by_id:
-            response = ModelResponse(kind="paragraph_answer", paragraph_answer=ParagraphAnswer.model_validate(raw))
-            record.response_shape = "answer_with_paragraph_evidence"
-        elif request.stage == "review":
-            response = ModelResponse(kind="review", review=ContentReview.model_validate(raw))
-            record.response_shape = "review_object"
-        else:
-            response = ModelResponse(
-                kind="answer", answer=materialize_answer(WireAnswer.model_validate(raw), request.evidence)
+        stripped = message.content.lstrip()
+        if looks_like_markup(message.content):
+            paragraph_answer, recovery_kind = decode_response_markup(message.content)
+        elif stripped.startswith("{") or stripped.startswith("```json"):
+            raw, recovery_kind = decode_response_json(
+                message.content,
+                recover_controls=True,
             )
-            record.response_shape = "answer_object"
-        expected = "answer"
-        if is_citation_patch(request.repair_feedback):
-            expected = "citation_patch"
-        elif request.cite_by_id:
-            expected = "paragraph_answer"
-        elif request.stage in {"plan", "summary"} or (
-            request.stage == "review" and not request.cite_by_id
-        ):
-            expected = request.stage
-        if response.kind != expected:
-            raise ModelServiceError(code="unexpected_model_response")
+            paragraph_answer = ParagraphAnswer.model_validate(raw)
+        else:
+            paragraph_answer, recovery_kind = decode_response_markup(message.content)
+        if recovery_kind:
+            record.response_recovery = recovery_kind
+        response = ModelResponse(
+            kind="paragraph_answer",
+            paragraph_answer=paragraph_answer,
+        )
+        record.response_shape = "answer_with_paragraph_evidence"
         return CallOutcome(response, record, protocol_state)
     except ModelServiceError as error:
         error.protocol_state = protocol_state
@@ -244,6 +226,16 @@ def decode_chat_completion(result, request, record, config, native_thinking):
         failure.protocol_state = (
             None if request.cite_by_id and record.finish_reason == "stop" else protocol_state
         )
+        raise failure from None
+    except MarkupSyntaxError as error:
+        record.validation_stage = "markup_syntax"
+        record.validation_errors = [error.diagnostic]
+        record.error_code = "invalid_model_response"
+        record.billing_status = (
+            "unknown" if record.input_tokens is None else "not_calculated"
+        )
+        failure = ModelServiceError(code="invalid_model_response", record=record)
+        failure.protocol_state = None if request.cite_by_id else protocol_state
         raise failure from None
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         record.validation_stage = "json_syntax"

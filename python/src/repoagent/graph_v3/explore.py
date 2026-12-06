@@ -2,16 +2,26 @@
 
 import re
 from collections import defaultdict
+from itertools import zip_longest
 
 from .index import fts_expression, json_text, scope_sql
 from .source import file_scope
 from .syntax import utf8_boundary
-from .tools import node_item
+from .tools import BEHAVIORAL_EDGES, node_item
 
 ANCHORS = re.compile(r"[\w][\w./:-]*", re.UNICODE)
-MAX_BYTES = 16 * 1024
-MAX_LINES = 120
-MAX_FILES = 4
+MAX_BYTES = 28 * 1024
+MAX_LINES = 220
+MAX_FILES = 6
+MAX_RELATED_FILES = 16
+WINDOW_EXACT_SPAN = 36
+WINDOW_RETRIEVED_SPAN = 38
+WINDOW_MAX_STEP_LINES = 38
+WINDOWS_TAIL_RESERVE_BYTES = 4096
+CORE_RRF_BOOST = 1.15
+ANCHOR_QUESTION_MAX_FREQ = 12
+ANCHOR_PER_NAME_PASS1 = 2
+REL_PER_SEED_KIND_PASS1 = 2
 
 
 def lexical(inv, query, scope, limit):
@@ -32,44 +42,135 @@ def lexical(inv, query, scope, limit):
     ]
 
 
+def _looks_code_identifier(token):
+    return any(ch.isupper() or ch in "_./:-" for ch in token)
+
+
 def anchors(inv, query, keywords, symbols, scope):
-    values = inv.nodes(symbols)
-    names = sorted(
-        {word.strip(".") for word in ANCHORS.findall(query)} | set(keywords)
-    )[:60]
+    explicit = [
+        row for row in inv.nodes(symbols) if file_scope(row["path"], scope)
+    ]
+    kw_names = {
+        word.strip(".") for word in keywords if isinstance(word, str) and word.strip(".")
+    }
+    q_names = {
+        word.strip(".")
+        for word in ANCHORS.findall(query)
+        if word.strip(".")
+        and (len(word.strip(".")) > 2 or _looks_code_identifier(word.strip(".")))
+    } - kw_names
+    all_names = (sorted(kw_names) + sorted(q_names))[:80]
     predicate, parameters = scope_sql("path", scope)
-    if names:
-        slots = ",".join("?" for _ in names)
-        result = inv.graph.execute(
+    matched = []
+    if all_names:
+        slots = ",".join("?" for _ in all_names)
+        exact_rows = inv.graph.execute(
             f"""
             SELECT * FROM node WHERE {predicate} AND
               ((kind='file' AND path IN ({slots})) OR
-               (kind!='file' AND (name IN ({slots}) OR qualified IN ({slots}))))
-            ORDER BY (kind='file') DESC,path,line,col,id LIMIT 24
+               (kind!='file' AND qualified IN ({slots})))
+            ORDER BY (kind='file') DESC,path,line,col,id LIMIT 128
             """,
-            (*parameters, *names, *names, *names),
+            (*parameters, *all_names, *all_names),
         )
-        values.extend(node_item(row) for row in result)
-    return list(
-        {
-            row["symbol_id"]: row for row in values if file_scope(row["path"], scope)
-        }.values()
-    )
+        for row in exact_rows:
+            item = node_item(row)
+            if file_scope(item["path"], scope):
+                matched.append(
+                    (
+                        0 if row["kind"] == "file" else 1,
+                        not inv.is_core_path(item["path"]),
+                        0,
+                        item["path"],
+                        item["start_line"],
+                        item["column_bytes"],
+                        item["symbol_id"],
+                        item,
+                    )
+                )
+        freq = dict(
+            inv.graph.execute(
+                f"""
+                SELECT name, COUNT(*) FROM node WHERE kind!='file' AND {predicate}
+                  AND name IN ({slots}) GROUP BY name
+                """,
+                (*parameters, *all_names),
+            )
+        )
+        eligible = [
+            name
+            for name in all_names
+            if name in freq
+            and (
+                name in kw_names
+                or freq[name] <= ANCHOR_QUESTION_MAX_FREQ
+                or _looks_code_identifier(name)
+            )
+        ]
+        if eligible:
+            eslots = ",".join("?" for _ in eligible)
+            name_rows = inv.graph.execute(
+                f"""
+                SELECT * FROM node WHERE kind!='file' AND {predicate}
+                  AND name IN ({eslots})
+                ORDER BY path,line,col,id LIMIT 1000
+                """,
+                (*parameters, *eligible),
+            )
+            for row in name_rows:
+                item = node_item(row)
+                if not file_scope(item["path"], scope):
+                    continue
+                tier = 2 if row["name"] in kw_names else 3
+                matched.append(
+                    (
+                        tier,
+                        not inv.is_core_path(item["path"]),
+                        freq.get(row["name"], 1),
+                        item["path"],
+                        item["start_line"],
+                        item["column_bytes"],
+                        item["symbol_id"],
+                        item,
+                    )
+                )
+    matched.sort(key=lambda entry: entry[:-1])
+    seen = {row["symbol_id"] for row in explicit}
+    ordered = list(explicit)
+    overflow = []
+    name_counts = defaultdict(int)
+    for entry in matched:
+        item = entry[-1]
+        sid = item["symbol_id"]
+        if sid in seen:
+            continue
+        seen.add(sid)
+        if item["kind"] != "file" and name_counts[item["name"]] >= ANCHOR_PER_NAME_PASS1:
+            overflow.append(item)
+            continue
+        name_counts[item["name"]] += 1
+        ordered.append(item)
+    ordered.extend(overflow)
+    return ordered[:24]
 
 
-def selected_chunks(inv, word, vector, limit=12):
+def selected_chunks(inv, word, vector, limit=16):
     ranks = defaultdict(float)
     for result in (word, vector):
         for rank, item in enumerate(result, start=1):
             ranks[item] += 1 / (60 + rank)
-    ordered = sorted(ranks, key=lambda item: -ranks[item])
-    ranges, hits = defaultdict(list), []
-    for chunk in ordered:
+    scored = []
+    for chunk, rrf in ranks.items():
         row = inv.graph.execute(
             "SELECT id,path,line,end_line,b0,b1,symbol FROM chunk WHERE id=?", (chunk,)
         ).fetchone()
         if row is None:
             continue
+        boost = CORE_RRF_BOOST if inv.is_core_path(row["path"]) else 1.0
+        scored.append((-(rrf * boost), row["path"], row["b0"], dict(row)))
+    scored.sort(key=lambda entry: entry[:3])
+    ranges, hits = defaultdict(list), []
+    for _, _, _, row in scored:
         left, right = row["b0"], row["b1"]
         if any(
             max(0, min(right, end) - max(left, start))
@@ -78,18 +179,19 @@ def selected_chunks(inv, word, vector, limit=12):
         ):
             continue
         ranges[row["path"]].append((left, right))
-        hits.append(dict(row))
+        hits.append(row)
         if len(hits) == limit:
             break
     return hits
 
 
 def discover(inv, question, keywords, scope, *, use_vectors=True):
-    word = lexical(inv, " ".join([question, *keywords]), scope, 40)
+    query_text = " ".join(part for part in [question, *keywords] if part)
+    word = lexical(inv, query_text, scope, 40)
     vectors, status = [], "disabled"
     if use_vectors and inv.vector is not None:
         try:
-            vectors, status = inv.vector.search(question, scope, 40)
+            vectors, status = inv.vector.search(query_text, scope, 40)
         except Exception as error:
             status = f"failed:{type(error).__name__}"
     return selected_chunks(inv, word, vectors), {
@@ -99,17 +201,77 @@ def discover(inv, question, keywords, scope, *, use_vectors=True):
     }
 
 
-def fits(payload):
-    return len(json_text(payload).encode()) <= MAX_BYTES - 512
+def fits(payload, reserve=0):
+    return len(json_text(payload).encode()) <= MAX_BYTES - 512 - reserve
 
 
-def add_item(payload, group, item):
+def add_item(payload, group, item, *, reserve=0):
     payload[group].append(item)
-    if fits(payload):
+    if fits(payload, reserve=reserve):
         return True
     payload[group].pop()
     payload["truncated"] = True
     return False
+
+
+def _interleave_relations(inv, out_rels, in_rels, nodes, seed):
+    seed_rank = {sid: idx for idx, sid in enumerate(seed)}
+    has_core = bool(inv.core_roots())
+
+    def rank(edge, *, is_in):
+        src_path = nodes.get(edge["source"], {}).get("path", edge["path"])
+        dst_path = nodes.get(edge["target"], {}).get("path", edge["path"])
+        if has_core:
+            both_core = inv.is_core_path(src_path) and inv.is_core_path(dst_path)
+            any_core = inv.is_core_path(src_path) or inv.is_core_path(dst_path)
+        else:
+            both_core = any_core = True
+        anchor_seed = edge["target"] if is_in else edge["source"]
+        s_rank = seed_rank.get(
+            anchor_seed,
+            seed_rank.get(
+                edge["source"], seed_rank.get(edge["target"], len(seed))
+            ),
+        )
+        kind_rank = (
+            0 if edge["kind"] == "CALLS" else (1 if edge["kind"] == "INHERITS" else 2)
+        )
+        cross_file = src_path != dst_path
+        return (
+            not both_core,
+            not any_core,
+            edge["kind"] not in BEHAVIORAL_EDGES,
+            s_rank,
+            kind_rank,
+            not cross_file,
+            edge["depth"],
+            edge["path"],
+            edge["line"],
+            edge["id"],
+        )
+
+    def diversify(edges, *, is_in):
+        sorted_edges = sorted(edges, key=lambda edge: rank(edge, is_in=is_in))
+        primary, overflow = [], []
+        counts = defaultdict(int)
+        for edge in sorted_edges:
+            anchor_seed = edge["target"] if is_in else edge["source"]
+            bucket = (anchor_seed, edge["kind"])
+            if counts[bucket] >= REL_PER_SEED_KIND_PASS1:
+                overflow.append(edge)
+                continue
+            counts[bucket] += 1
+            primary.append(edge)
+        return primary + overflow
+
+    ordered_out = diversify(out_rels, is_in=False)
+    ordered_in = diversify(in_rels, is_in=True)
+    seen = {}
+    for pair in zip_longest(ordered_out, ordered_in):
+        for edge in pair:
+            if edge is not None:
+                seen.setdefault(edge["id"], edge)
+    return list(seen.values())
 
 
 def explore(
@@ -122,6 +284,7 @@ def explore(
         definitions=[],
         relations=[],
         windows=[],
+        related_files=[],
         retrieval={},
         truncated=False,
         coverage=inv.coverage(),
@@ -139,9 +302,9 @@ def explore(
             + [row["symbol"] for row in chunks if row["symbol"]]
         )
     )[:10]
-    relations, all_ids = [], seed
+    out_rels, in_rels, all_ids = [], [], seed
     if seed and expand:
-        relations, all_ids, _, _, response["truncated"] = inv.walk(
+        out_rels, out_ids, _, _, out_trunc = inv.walk(
             seed,
             ("CALLS", "IMPORTS", "INHERITS"),
             "out",
@@ -149,23 +312,59 @@ def explore(
             node_limit=64,
             edge_limit=128,
         )
+        in_rels, in_ids, _, _, in_trunc = inv.walk(
+            seed,
+            ("CALLS", "INHERITS"),
+            "in",
+            1,
+            node_limit=32,
+            edge_limit=48,
+        )
+        all_ids = list(dict.fromkeys([*out_ids, *in_ids]))
+        response["truncated"] = bool(out_trunc or in_trunc)
     nodes = {
         node["symbol_id"]: node
         for node in inv.nodes(all_ids)
         if file_scope(node["path"], scope)
     }
+    relations = _interleave_relations(inv, out_rels, in_rels, nodes, seed)
+    seed_set = set(seed)
+    explicit_set = set(symbol_ids)
+    has_core = bool(inv.core_roots())
+    primary_exact = [
+        row
+        for row in exact
+        if not has_core
+        or inv.is_core_path(row["path"])
+        or row["symbol_id"] in explicit_set
+    ]
+    secondary_exact = [row for row in exact if row not in primary_exact]
     windows = [
         (
             row["path"],
             row["start_line"],
-            min(row["end_line"], row["start_line"] + 20),
+            min(row["end_line"], row["start_line"] + WINDOW_EXACT_SPAN),
             "exact",
         )
-        for row in exact
+        for row in primary_exact
     ]
     windows += [
-        (row["path"], row["line"], min(row["end_line"], row["line"] + 24), "retrieved")
+        (
+            row["path"],
+            row["line"],
+            min(row["end_line"], row["line"] + WINDOW_RETRIEVED_SPAN),
+            "retrieved",
+        )
         for row in chunks
+    ]
+    windows += [
+        (
+            row["path"],
+            row["start_line"],
+            min(row["end_line"], row["start_line"] + WINDOW_EXACT_SPAN),
+            "exact",
+        )
+        for row in secondary_exact
     ]
     for edge in relations:
         if (
@@ -183,10 +382,20 @@ def explore(
             (
                 target["path"],
                 target["start_line"],
-                min(target["start_line"] + 14, target["end_line"]),
+                min(target["start_line"] + 16, target["end_line"]),
                 "related_definition",
             )
         )
+        if edge["source"] not in seed_set:
+            src_node = nodes[edge["source"]]
+            windows.append(
+                (
+                    src_node["path"],
+                    src_node["start_line"],
+                    min(src_node["start_line"] + 16, src_node["end_line"]),
+                    "caller_or_subclass",
+                )
+            )
     for node in exact:
         add_item(response, "anchors", node)
     for row in chunks:
@@ -216,7 +425,7 @@ def explore(
         lines = raw.split(b"\n")
         new_lines = [
             line
-            for line in range(start, min(end, len(lines), start + 24) + 1)
+            for line in range(start, min(end, len(lines), start + WINDOW_MAX_STEP_LINES) + 1)
             if (path, line) not in used_lines
         ][: MAX_LINES - len(used_lines)]
         if not new_lines:
@@ -230,22 +439,67 @@ def explore(
             )
         while material:
             item = dict(path=path, reason=why, lines=material)
-            if add_item(response, "windows", item):
+            if add_item(
+                response, "windows", item, reserve=WINDOWS_TAIL_RESERVE_BYTES
+            ):
                 used_files.add(path)
                 used_lines.update((path, line["line"]) for line in material)
                 break
             material = material[:-1]
-    for symbol_id, node in nodes.items():
-        if symbol_id not in {item["symbol_id"] for item in response["anchors"]}:
-            add_item(response, "definitions", node)
-    available = {
-        row["symbol_id"] for row in response["anchors"] + response["definitions"]
-    }
+    related_reasons: dict[str, list[str]] = defaultdict(list)
+    related_symbols: dict[str, list[str]] = defaultdict(list)
+    for path, _, _, why in windows:
+        if path not in used_files and why not in related_reasons[path]:
+            related_reasons[path].append(why)
+    for node in nodes.values():
+        npath = node["path"]
+        if npath not in used_files:
+            if not related_reasons[npath]:
+                related_reasons[npath].append("related_definition")
+            if node["name"] not in related_symbols[npath]:
+                related_symbols[npath].append(node["name"])
+    ordered_related = sorted(
+        enumerate(related_reasons.items()),
+        key=lambda pair: (not inv.is_core_path(pair[1][0]), pair[0]),
+    )
+    for _, (rel_path, reasons) in ordered_related[:MAX_RELATED_FILES]:
+        entry = {"path": rel_path, "reasons": reasons[:2]}
+        if related_symbols[rel_path]:
+            entry["symbols"] = related_symbols[rel_path][:4]
+        if not add_item(response, "related_files", entry):
+            break
+    available = {row["symbol_id"] for row in response["anchors"]}
     for edge in relations:
         if (
-            edge["source"] in available
-            and edge["target"] in available
-            and file_scope(edge["path"], scope)
+            edge["source"] not in nodes
+            or edge["target"] not in nodes
+            or not file_scope(edge["path"], scope)
         ):
-            add_item(response, "relations", edge)
+            continue
+        missing_defs = [
+            nodes[sid]
+            for sid in dict.fromkeys((edge["source"], edge["target"]))
+            if sid not in available
+        ]
+        response["definitions"].extend(missing_defs)
+        response["relations"].append(edge)
+        if fits(response):
+            available.update(node["symbol_id"] for node in missing_defs)
+        else:
+            response["relations"].pop()
+            if missing_defs:
+                del response["definitions"][-len(missing_defs) :]
+            response["truncated"] = True
+    remaining_nodes = sorted(
+        (node for sid, node in nodes.items() if sid not in available),
+        key=lambda node: (
+            not inv.is_core_path(node["path"]),
+            node["path"],
+            node["start_line"],
+            node["symbol_id"],
+        ),
+    )
+    for node in remaining_nodes:
+        if not add_item(response, "definitions", node):
+            break
     return response

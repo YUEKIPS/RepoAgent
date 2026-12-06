@@ -4,6 +4,7 @@ from contextlib import closing
 from struct import pack
 
 import pytest
+
 from repoagent.graph_v3.bindings import Project
 from repoagent.graph_v3.explore import MAX_BYTES
 from repoagent.graph_v3.index import build, json_text, metadata
@@ -429,3 +430,354 @@ def test_implicit_receiver_and_reassignment():
     )
     assert first.targets[0].qualified == "a.A.helper"
     assert not second.targets and second.reason == "shadowed_or_dynamic"
+
+
+def test_find_text_regex_files_mode_read_lines_batch_and_explore_related(tmp_path):
+    from repoagent.graph_v3.evidence import project_source
+    from repoagent.graph_v3.tools import READ_BATCH_MAX_BYTES, READ_ITEM_MAX_BYTES
+
+    repo, data = tmp_path / "repo", tmp_path / "data"
+    repo.mkdir()
+    git(repo, "init", "--quiet")
+    files = {
+        f"pkg/mod{i}.py": (
+            f"def version_gate_{i}():\n"
+            f"    # minimum_version check {i}\n"
+            f"    return 'TOKEN_{i}' + '{'a' * 9000}'\n"
+        )
+        for i in range(9)
+    }
+    files["tests/test_version_gate.py"] = (
+        "def test_minimum_version():\n    assert 'MINIMUM_VERSION'.lower() == 'minimum_version'\n"
+    )
+    files["giant.txt"] = "z" * 25_000 + "\n"
+    snap = prepare(data, repo, commit(repo, files))
+    build(data, snap)
+    with (
+        closing(Investigation(data, snap)) as inv,
+        closing(InvestigationSession(data, inv, "p2tools")) as session,
+    ):
+        # 1. find_text output_mode='files' + regex + case_sensitive=False
+        res_files = session.call(
+            "find_text",
+            {
+                "text": r"minimum_version|TOKEN_[0-2]",
+                "regex": True,
+                "case_sensitive": False,
+                "output_mode": "files",
+            },
+        )
+        assert res_files["ok"], res_files
+        assert res_files["result"]["output_mode"] == "files"
+        by_path = {item["path"]: item for item in res_files["result"]["items"]}
+        assert "tests/test_version_gate.py" in by_path
+        assert by_path["tests/test_version_gate.py"]["match_count"] == 3
+        assert by_path["pkg/mod0.py"]["match_count"] == 2
+        assert len(by_path) == 10
+
+        # Invalid regex returns recoverable error instead of crashing
+        bad_rx = session.call("find_text", {"text": "[unclosed", "regex": True})
+        assert not bad_rx["ok"] and bad_rx["error"]["recoverable"]
+
+        # 2. read_lines allows >16KB total across a batch while capping any single giant item at 16KB
+        batch = inv.read_lines(
+            [
+                {"path": "pkg/mod0.py", "start_line": 1, "end_line": 3},
+                {"path": "pkg/mod1.py", "start_line": 1, "end_line": 3},
+                {"path": "pkg/mod2.py", "start_line": 1, "end_line": 3},
+            ]
+        )["items"]
+        assert all(item["status"] == "matched" and item["next_cursor"] is None for item in batch)
+        total_bytes = sum(len(item["text"].encode()) for item in batch)
+        assert READ_ITEM_MAX_BYTES < total_bytes <= READ_BATCH_MAX_BYTES
+
+        giant = inv.read_lines([{"path": "giant.txt", "start_line": 1, "end_line": 1}])["items"][0]
+        assert len(giant["text"].encode()) == READ_ITEM_MAX_BYTES and giant["next_cursor"] is not None
+
+        # 3. explore_behavior respects MAX_BYTES, widens files to 6, surfaces related_files, and projects cleanly
+        exp = session.call("explore_behavior", {"question": "minimum_version version_gate"})
+        assert exp["ok"], exp
+        payload = exp["result"]
+        assert len(json_text(payload).encode()) <= MAX_BYTES + 256
+        assert len({w["path"] for w in payload["windows"]}) <= 6
+        assert isinstance(payload["related_files"], list) and len(payload["related_files"]) >= 1
+        assert not ({r["path"] for r in payload["related_files"]} & {w["path"] for w in payload["windows"]})
+        projected, groups = project_source(inv, "explore_behavior", payload)
+        assert projected["related_files"] == payload["related_files"]
+        assert groups
+
+
+def test_batch1_explore_in_hop_vector_keywords_and_wider_window(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.explore import discover
+    from repoagent.graph_v3.index import build
+    from repoagent.graph_v3.session import InvestigationSession
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_b1"
+    (repo / "pkg").mkdir(parents=True)
+    # Long 34-line core function so we verify widened window (>24 lines) captures body lines.
+    body_lines = "\n".join(f"    acc += {i}" for i in range(1, 30))
+    (repo / "pkg" / "core.py").write_text(
+        "class BaseEngine:\n"
+        "    def run_hook(self, value):\n"
+        "        acc = value\n"
+        f"{body_lines}\n"
+        "        if acc > 100:\n"
+        "            return acc\n"
+        "        return 0\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "caller.py").write_text(
+        "from pkg.core import BaseEngine\n\n"
+        "class CustomEngine(BaseEngine):\n"
+        "    def trigger(self):\n"
+        "        return self.run_hook(42)\n",
+        encoding="utf-8",
+    )
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with (
+        closing(Investigation(root, snap)) as inv,
+        closing(InvestigationSession(root, inv, "b1-test")) as session,
+    ):
+        # 1. explore_behavior walks 1-hop 'in' to surface subclass CustomEngine from BaseEngine anchor,
+        # and returns >24 lines for the core window without truncating early.
+        exp = session.call(
+            "explore_behavior",
+            {"question": "BaseEngine", "keywords": ["run_hook"]},
+        )
+        assert exp["ok"], exp
+        res = exp["result"]
+        rel_kinds = {r["kind"] for r in res["relations"]}
+        assert "INHERITS" in rel_kinds
+        all_paths = {w["path"] for w in res["windows"]} | {r["path"] for r in res["related_files"]}
+        assert "pkg/caller.py" in all_paths
+        core_lines = {
+            row["line"]
+            for w in res["windows"]
+            if w["path"] == "pkg/core.py"
+            for row in w["lines"]
+        }
+        assert len(core_lines) > 25 and 33 in core_lines
+
+        # 2. discover() passes keywords together with question into vector search.
+        seen_queries = []
+
+        class StubVector:
+            def search(self, query, scope, limit):
+                seen_queries.append((query, scope, limit))
+                return [], "ready"
+
+        inv.vector = StubVector()
+        discover(inv, "核心钩子如何工作", ["BaseEngine", "run_hook"], "", use_vectors=True)
+        assert seen_queries and "BaseEngine" in seen_queries[0][0] and "run_hook" in seen_queries[0][0]
+
+
+def test_batch2_bindings_mixin_inheritance_cls_and_init_reexport(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.index import build
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_b2"
+    (repo / "pkg" / "sub").mkdir(parents=True)
+    (repo / "pkg" / "sub" / "mixin.py").write_text(
+        "class RouteMixin:\n"
+        "    def add_route(self, path):\n"
+        "        return path\n\n"
+        "    @classmethod\n"
+        "    def default_prefix(cls):\n"
+        "        return '/api'\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "__init__.py").write_text(
+        "from .sub.mixin import RouteMixin\n",
+        encoding="utf-8",
+    )
+    (repo / "pkg" / "app.py").write_text(
+        "from pkg import RouteMixin\n\n"
+        "class App(RouteMixin):\n"
+        "    @classmethod\n"
+        "    def create(cls):\n"
+        "        return cls.default_prefix()\n\n"
+        "    def mount(self):\n"
+        "        return self.add_route('/v1')\n",
+        encoding="utf-8",
+    )
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with closing(Investigation(root, snap)) as inv:
+        mount_id = inv.find_definitions(name="mount", path="pkg/app.py")["items"][0]["symbol_id"]
+        create_id = inv.find_definitions(name="create", path="pkg/app.py")["items"][0]["symbol_id"]
+        app_id = inv.find_definitions(name="App", path="pkg/app.py")["items"][0]["symbol_id"]
+
+        # 1. App inherits RouteMixin across pkg/__init__.py re-export.
+        bases = inv.query_relations(app_id, direction="out", kinds=["INHERITS"])
+        assert any(n["name"] == "RouteMixin" and n["path"] == "pkg/sub/mixin.py" for n in bases["definitions"])
+
+        # 2. self.add_route() resolves to inherited RouteMixin.add_route.
+        mount_calls = inv.query_relations(mount_id, direction="out", kinds=["CALLS"])
+        assert any(n["name"] == "add_route" and n["path"] == "pkg/sub/mixin.py" for n in mount_calls["definitions"])
+
+        # 3. cls.default_prefix() resolves to inherited RouteMixin.default_prefix.
+        create_calls = inv.query_relations(create_id, direction="out", kinds=["CALLS"])
+        assert any(
+            n["name"] == "default_prefix" and n["path"] == "pkg/sub/mixin.py"
+            for n in create_calls["definitions"]
+        )
+
+
+def test_explore_and_graph_priority_ranking_and_paired_relations(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.explore import MAX_BYTES
+    from repoagent.graph_v3.index import build, json_text
+    from repoagent.graph_v3.session import InvestigationSession
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_prio"
+    (repo / "src" / "mycore").mkdir(parents=True)
+    (repo / "examples").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+
+    # Core module with Engine, SignalRouter, and 20 outgoing helper calls to generate many definitions.
+    (repo / "src" / "mycore" / "__init__.py").write_text("", encoding="utf-8")
+    helpers = "\n".join(
+        f"def helper_{i}(x):\n"
+        f"    padding_{i} = 'core_helper_body_' + str(x)\n"
+        f"    return padding_{i}\n"
+        for i in range(20)
+    )
+    helper_calls = "\n".join(f"        helper_{i}(value)" for i in range(20))
+    (repo / "src" / "mycore" / "helpers.py").write_text(helpers, encoding="utf-8")
+    (repo / "src" / "mycore" / "engine.py").write_text(
+        "from mycore.helpers import "
+        + ", ".join(f"helper_{i}" for i in range(20))
+        + "\n\n"
+        "class Engine:\n"
+        "    def dispatch(self, value):\n"
+        f"{helper_calls}\n"
+        "        return value\n\n"
+        "class SignalRouter:\n"
+        "    def register(self, name):\n"
+        "        return name\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "mycore" / "runner.py").write_text(
+        "from mycore.engine import Engine, SignalRouter\n\n"
+        "class WorkerEngine(Engine):\n"
+        "    def boot(self):\n"
+        "        return self.dispatch(1)\n\n"
+        "class CustomRouter(SignalRouter):\n"
+        "    pass\n\n"
+        "def wire_signals():\n"
+        "    router = SignalRouter()\n"
+        "    return router.register('boot')\n",
+        encoding="utf-8",
+    )
+
+    # Many examples/ files (alphabetically before src/) importing/calling Engine and defining generic version().
+    for i in range(15):
+        (repo / "examples" / f"demo_{i:02d}.py").write_text(
+            "from mycore.engine import Engine\n\n"
+            f"class EngineDemo{i}:\n"
+            "    def version(self):\n"
+            f"        return Engine().dispatch({i})\n"
+            + ("class Engine:\n    pass\n" if i == 0 else ""),
+            encoding="utf-8",
+        )
+
+    # tests/ with internal helper imports (must NOT spoof core_roots) + external import of src.
+    (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "tests" / "helpers.py").write_text(
+        "def make_case(x):\n    return x\n", encoding="utf-8"
+    )
+    for i in range(4):
+        (repo / "tests" / f"test_case_{i}.py").write_text(
+            "from mycore.engine import Engine\n"
+            "from tests.helpers import make_case\n\n"
+            f"def test_engine_{i}():\n"
+            f"    return Engine().dispatch(make_case({i}))\n",
+            encoding="utf-8",
+        )
+
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with (
+        closing(Investigation(root, snap)) as inv,
+        closing(InvestigationSession(root, inv, "prio-test")) as session,
+    ):
+        # 1. Cross-root coreness identifies 'src' only (immune to tests/ internal edges and examples/).
+        assert inv.core_roots() == frozenset({"src"})
+
+        # 2. find_definitions(name='Engine') ranks src/mycore/engine.py ahead of examples/demo_00.py.
+        defs = inv.find_definitions(name="Engine")["items"]
+        assert defs[0]["path"] == "src/mycore/engine.py"
+
+        # 3. query_relations(in) puts same-subtree src/mycore/runner.py behavioral edge before examples/ imports.
+        engine_id = defs[0]["symbol_id"]
+        in_res = inv.query_relations(engine_id, direction="in", kinds=["CALLS", "IMPORTS", "INHERITS"])
+        assert in_res["relations"]
+        assert in_res["relations"][0]["path"] == "src/mycore/runner.py"
+        assert in_res["relations"][0]["kind"] in {"CALLS", "INHERITS"}
+
+        # 4. Multi-origin walk round-robin prevents hub Engine from starving SignalRouter under small edge_limit.
+        router_id = inv.find_definitions(name="SignalRouter", path="src/mycore/engine.py")["items"][0]["symbol_id"]
+        in_edges, _, _, _, _ = inv.walk(
+            [engine_id, router_id],
+            ("CALLS", "INHERITS"),
+            "in",
+            1,
+            node_limit=32,
+            edge_limit=6,
+        )
+        assert any(e["target"] == router_id for e in in_edges)
+        assert any(e["target"] == engine_id for e in in_edges)
+
+        # 5. explore_behavior suppresses generic 'version' flood, keeps SignalRouter in anchors,
+        # never starves relations (including in-edges), and guarantees relation endpoint closure.
+        exp = session.call(
+            "explore_behavior",
+            {"question": "How does Engine version dispatch work with SignalRouter?"},
+        )
+        assert exp["ok"], exp
+        res = exp["result"]
+        assert len(json_text(res).encode()) <= MAX_BYTES
+        anchor_names = [a["name"] for a in res["anchors"]]
+        assert "SignalRouter" in anchor_names
+        assert "Engine" in anchor_names
+        assert anchor_names.count("version") == 0
+        assert len(res["relations"]) >= 2
+        assert any(r["kind"] == "INHERITS" and r["path"] == "src/mycore/runner.py" for r in res["relations"])
+        available = {n["symbol_id"] for n in res["anchors"] + res["definitions"]}
+        assert all(r["source"] in available and r["target"] in available for r in res["relations"])
+        assert not ({r["path"] for r in res["related_files"]} & {w["path"] for w in res["windows"]})

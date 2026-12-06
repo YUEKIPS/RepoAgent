@@ -36,12 +36,12 @@ from repoagent.models.base import (
 )
 from repoagent.models.chat_payload import build_payload as build_payload
 from repoagent.models.chat_payload import compact_schema as compact_schema
-from repoagent.models.chat_payload import wire_feedback as wire_feedback
 from repoagent.models.chat_response import decode_chat_completion
 from repoagent.models.config import ModelConfig
 from repoagent.models.response_json import decode_response_json
 from repoagent.models.response_json import encode_json as encode
-from repoagent.tools.schema import SCHEMA_VERSION
+
+SCHEMA_VERSION = "graph-v3"
 
 
 def safe_transport_failure(error: BaseException) -> str:
@@ -384,3 +384,72 @@ class ChatCompletionsAdapter:
             raise ModelServiceError(code=record.error_code, record=record) from None
 
         return decode_chat_completion(result, request, record, self.config, self.native_thinking)
+
+    def complete_json(
+        self,
+        system: str,
+        user: str,
+        *,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        cancelled: Callable[[], bool] = lambda: False,
+    ) -> dict:
+        """发送无工具的结构化 JSON 辅助请求（供程序性记忆蒸馏、反思与裁判复用）。"""
+        resolved_max = self.config.capabilities.output_for(max_tokens)
+        payload = {
+            "model": self.model_id,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "stream": False,
+            "temperature": int(self.config.generation.temperature)
+            if self.config.generation.temperature.is_integer()
+            else self.config.generation.temperature,
+            "response_format": {"type": "json_object"},
+        }
+        if resolved_max is not None:
+            payload["max_tokens"] = resolved_max
+        extra = json.loads(json.dumps(self.config.generation.extra_body))
+        thinking_mode = (
+            "off"
+            if (
+                self.config.capabilities.can_disable_thinking
+                and self.config.capabilities.thinking_format == "deepseek"
+            )
+            else self.native_thinking
+        )
+        extra.update(self.config.capabilities.thinking_body(thinking_mode))
+        if extra:
+            payload["extra_body"] = extra
+        effective_timeout = self.request_timeout if timeout is None else timeout
+        try:
+            coroutine = self._send(payload, effective_timeout, cancelled)
+            result = (
+                self._transport.run(coroutine)
+                if self._transport is not None
+                else asyncio.run(coroutine)
+            )
+        except ModelServiceError:
+            raise
+        except (APITimeoutError, httpx2.TimeoutException):
+            raise ModelTimeoutError(code="request_timeout") from None
+        except AuthenticationError:
+            raise ModelServiceError(code="authentication_error") from None
+        except RateLimitError:
+            raise ModelServiceError(code="rate_limited") from None
+        except APIConnectionError:
+            raise ModelServiceError(code="model_connection_error") from None
+        except APIStatusError as error:
+            raise ModelServiceError(code=f"model_http_{error.status_code}") from None
+        choices = getattr(result, "choices", None) or []
+        if not choices or not getattr(choices[0], "message", None):
+            raise ModelServiceError(code="invalid_model_response")
+        content = choices[0].message.content or ""
+        try:
+            parsed, _ = decode_response_json(content, recover_controls=True)
+        except json.JSONDecodeError:
+            raise ModelServiceError(code="invalid_model_response") from None
+        if not isinstance(parsed, dict):
+            raise ModelServiceError(code="invalid_model_response")
+        return parsed

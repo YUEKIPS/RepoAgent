@@ -4,6 +4,7 @@ import base64
 import fnmatch
 import itertools
 import json
+import re
 from collections import deque
 
 from repoagent.snapshots.repository import safe_relative
@@ -14,6 +15,24 @@ from .syntax import line_map, utf8_boundary
 from .vector import VectorSearch
 
 EDGE_TYPES = ("CALLS", "IMPORTS", "INHERITS", "CONTAINS")
+BEHAVIORAL_EDGES = frozenset({"CALLS", "INHERITS"})
+READ_ITEM_MAX_BYTES = 16 * 1024
+READ_BATCH_MAX_BYTES = 36 * 1024
+
+
+def top_dir(path):
+    return path.split("/", 1)[0] if "/" in path else ""
+
+
+def common_prefix_depth(left, right):
+    left_dirs = left.split("/")[:-1]
+    right_dirs = right.split("/")[:-1]
+    depth = 0
+    for a, b in zip(left_dirs, right_dirs):
+        if a != b:
+            break
+        depth += 1
+    return depth
 
 
 def path_value(path):
@@ -93,6 +112,28 @@ class Investigation:
         self.vector = (
             VectorSearch(root, self.index, embedder, enriched) if embedder else None
         )
+        self._core_roots = None
+
+    def core_roots(self):
+        if self._core_roots is not None:
+            return self._core_roots
+        if self.graph is None:
+            self._core_roots = frozenset()
+            return self._core_roots
+        roots = set()
+        for src_path, dst_path in self.graph.execute(
+            """SELECT DISTINCT edge.path, node.path FROM edge
+            JOIN node ON node.id=edge.dst WHERE edge.kind!='CONTAINS'"""
+        ):
+            dst_root = top_dir(dst_path)
+            if dst_root and top_dir(src_path) != dst_root:
+                roots.add(dst_root)
+        self._core_roots = frozenset(roots)
+        return self._core_roots
+
+    def is_core_path(self, path):
+        roots = self.core_roots()
+        return bool(roots) and top_dir(path) in roots
 
     def close(self):
         self.src.close()
@@ -168,11 +209,31 @@ class Investigation:
         )
         return dict(items=result, next_cursor=next_cursor, path=scope)
 
-    def find_text(self, text, path="", language=None, limit=25, cursor=None):
+    def find_text(
+        self,
+        text,
+        path="",
+        language=None,
+        regex=False,
+        case_sensitive=True,
+        output_mode="matches",
+        limit=None,
+        cursor=None,
+    ):
         scope = path_value(path)
         needle = text.encode()
         if not needle:
             raise ValueError("empty_literal")
+        if output_mode not in {"matches", "files"}:
+            raise ValueError("invalid_output_mode")
+        resolved_limit = limit if limit is not None else (50 if output_mode == "files" else 25)
+        compiled = None
+        if regex or not case_sensitive:
+            flags = re.MULTILINE | (0 if case_sensitive else re.IGNORECASE)
+            try:
+                compiled = re.compile(text if regex else re.escape(text), flags)
+            except re.error as exc:
+                raise ValueError("invalid_regex") from exc
         predicate, parameters = scope_sql("file.path", scope)
         if language:
             predicate += " AND file.language=?"
@@ -189,15 +250,57 @@ class Investigation:
             parameters,
         )
 
+        def iter_file_spans(source):
+            if compiled is None:
+                pos = source.find(needle)
+                while pos >= 0:
+                    yield pos, pos + len(needle)
+                    pos = source.find(needle, pos + len(needle))
+                return
+            decoded = source.decode("utf-8", errors="replace")
+            byte_pos = 0
+            char_pos = 0
+            for match in compiled.finditer(decoded):
+                m_start, m_end = match.start(), match.end()
+                if m_start == m_end:
+                    continue
+                byte_pos += len(decoded[char_pos:m_start].encode("utf-8"))
+                match_bytes = len(decoded[m_start:m_end].encode("utf-8"))
+                char_pos = m_end
+                start_b = byte_pos
+                byte_pos += match_bytes
+                yield start_b, byte_pos
+
         def matches():
             for row in rows:
                 source = row["utf8"]
-                pos = source.find(needle)
-                if pos < 0:
+                if output_mode == "files":
+                    count = 0
+                    first_span = None
+                    for span in iter_file_spans(source):
+                        if first_span is None:
+                            first_span = span
+                        count += 1
+                    if count == 0:
+                        continue
+                    pos, _ = first_span
+                    get_line = line_map(source)
+                    start_line_at = source.rfind(b"\n", 0, pos) + 1
+                    preview_start = utf8_boundary(source, max(start_line_at, pos - 40))
+                    stop = source.find(b"\n", pos)
+                    stop = len(source) if stop < 0 else stop
+                    preview_end = utf8_boundary(source, min(stop, pos + 100))
+                    yield dict(
+                        path=row["path"],
+                        match_count=count,
+                        first_line=get_line(pos),
+                        preview=source[preview_start:preview_end].decode(),
+                    )
                     continue
-                get_line = line_map(source)
-                while pos >= 0:
-                    end = pos + len(needle)
+                get_line = None
+                for pos, end in iter_file_spans(source):
+                    if get_line is None:
+                        get_line = line_map(source)
                     start_line_at = source.rfind(b"\n", 0, pos) + 1
                     end_line_at = source.rfind(b"\n", 0, end) + 1
                     preview_start = utf8_boundary(source, max(start_line_at, pos - 80))
@@ -216,15 +319,29 @@ class Investigation:
                         preview_truncated=preview_start != start_line_at
                         or preview_end != stop,
                     )
-                    pos = source.find(needle, pos + len(needle))
 
         items, next_cursor = page(
             matches(),
-            limit,
+            resolved_limit,
             cursor,
-            digest(self.snapshot, "text", text, scope, language),
+            digest(
+                self.snapshot,
+                "text",
+                text,
+                scope,
+                language,
+                bool(regex),
+                bool(case_sensitive),
+                output_mode,
+            ),
         )
-        return dict(items=items, next_cursor=next_cursor, path=scope, coverage=coverage)
+        return dict(
+            items=items,
+            next_cursor=next_cursor,
+            path=scope,
+            output_mode=output_mode,
+            coverage=coverage,
+        )
 
     def find_definitions(self, name=None, path=None, line=None, limit=25, cursor=None):
         if (
@@ -264,12 +381,25 @@ class Investigation:
             )
         if name:
             predicate, parameters = scope_sql("path", scope)
-            rows = self.graph.execute(
-                f"""SELECT * FROM node WHERE kind!='file' AND {predicate}
-                AND (qualified=? OR name=? OR substr(qualified,-?)=?)
-                ORDER BY (qualified=?) DESC,path,line,col,id""",
-                (*parameters, name, name, len(name) + 1, "." + name, name),
+            rows = list(
+                self.graph.execute(
+                    f"""SELECT * FROM node WHERE kind!='file' AND {predicate}
+                    AND (qualified=? OR name=? OR substr(qualified,-?)=?)
+                    ORDER BY (qualified=?) DESC,path,line,col,id""",
+                    (*parameters, name, name, len(name) + 1, "." + name, name),
+                )
             )
+            if self.core_roots():
+                rows.sort(
+                    key=lambda row: (
+                        row["qualified"] != name,
+                        not self.is_core_path(row["path"]),
+                        row["path"],
+                        row["line"],
+                        row["col"],
+                        row["id"],
+                    )
+                )
         else:
             rows = self.graph.execute(
                 "SELECT * FROM node WHERE path=? AND kind!='file' ORDER BY line,col,id",
@@ -293,14 +423,61 @@ class Investigation:
         )
 
     def edge_rows(self, actor, direction, kinds, limit):
+        actor_row = self.graph.execute(
+            "SELECT path FROM node WHERE id=?", (actor,)
+        ).fetchone()
+        actor_path = actor_row["path"] if actor_row else ""
         key = "src" if direction == "out" else "dst"
         placeholders = ",".join("?" for _ in kinds)
-        return self.graph.execute(
-            f"""SELECT edge.*,ref.via FROM edge LEFT JOIN ref ON ref.id=edge.ref
-            WHERE edge.{key}=? AND edge.kind IN ({placeholders}) ORDER BY edge.kind,edge.path,edge.line,edge.col,edge.id
-            LIMIT ?""",
-            (actor, *kinds, limit),
+        prefetch = max(limit * 16, 1024)
+        rows = list(
+            self.graph.execute(
+                f"""SELECT edge.*,ref.via,dst_node.path AS dst_path FROM edge
+                LEFT JOIN ref ON ref.id=edge.ref
+                LEFT JOIN node AS dst_node ON dst_node.id=edge.dst
+                WHERE edge.{key}=? AND edge.kind IN ({placeholders})
+                ORDER BY edge.kind,edge.path,edge.line,edge.col,edge.id
+                LIMIT ?""",
+                (actor, *kinds, prefetch),
+            )
         )
+
+        def rank_key(row):
+            other_path = (
+                (row["dst_path"] or row["path"])
+                if direction == "out"
+                else row["path"]
+            )
+            prox = common_prefix_depth(other_path, actor_path) if actor_path else 0
+            same_tree = prox > 0
+            core = self.is_core_path(other_path)
+            behavioral = row["kind"] in BEHAVIORAL_EDGES
+            if direction == "in":
+                return (
+                    not same_tree,
+                    not core,
+                    not behavioral,
+                    -prox,
+                    row["kind"],
+                    row["path"],
+                    row["line"],
+                    row["col"],
+                    row["id"],
+                )
+            return (
+                not behavioral,
+                not core,
+                not same_tree,
+                -prox,
+                row["kind"],
+                row["path"],
+                row["line"],
+                row["col"],
+                row["id"],
+            )
+
+        rows.sort(key=rank_key)
+        return rows[:limit]
 
     def walk(
         self,
@@ -313,11 +490,42 @@ class Investigation:
         node_limit=64,
         edge_limit=128,
     ):
-        discovered = {symbol: None for symbol in origins}
-        queue = deque((symbol, 0) for symbol in origins)
+        unique_origins = list(dict.fromkeys(origins))
+        discovered = {symbol: None for symbol in unique_origins}
         edges = {}
         truncated = False
         seen = set()
+        if len(unique_origins) > 1 and target is None and depth >= 1:
+            queue = deque()
+            active = deque()
+            for origin in unique_origins:
+                seen.add(origin)
+                active.append(
+                    (
+                        origin,
+                        iter(self.edge_rows(origin, direction, kinds, edge_limit + 1)),
+                    )
+                )
+            while active:
+                actor, it = active.popleft()
+                row = next(it, None)
+                if row is None:
+                    continue
+                if len(edges) >= edge_limit and row["id"] not in edges:
+                    truncated = True
+                    break
+                other = row["dst" if direction == "out" else "src"]
+                if other not in discovered and len(discovered) >= node_limit:
+                    truncated = True
+                    active.append((actor, it))
+                    continue
+                edges.setdefault(row["id"], relation_item(row, 1))
+                if other not in discovered:
+                    discovered[other] = (actor, row["id"])
+                    queue.append((other, 1))
+                active.append((actor, it))
+        else:
+            queue = deque((symbol, 0) for symbol in unique_origins)
         while queue and (target is None or target not in discovered):
             actor, level = queue.popleft()
             if level >= depth:
@@ -428,7 +636,7 @@ class Investigation:
         )
 
     def read_lines(self, ranges):
-        items, budget = [], 16 * 1024
+        items, budget = [], READ_BATCH_MAX_BYTES
         for request in ranges:
             path = path_value(request["path"])
             start, end = request["start_line"], request["end_line"]
@@ -461,7 +669,8 @@ class Investigation:
             pos = left + offset_for(request.get("cursor"), identity)
             if not left <= pos <= right or utf8_boundary(raw, pos) != pos:
                 raise ValueError("invalid_read_cursor_offset")
-            tail = utf8_boundary(raw, min(pos + budget, right))
+            item_budget = min(budget, READ_ITEM_MAX_BYTES)
+            tail = utf8_boundary(raw, min(pos + item_budget, right))
             budget -= tail - pos
             locations = line_map(raw)
             items.append(

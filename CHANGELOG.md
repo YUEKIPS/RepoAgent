@@ -1,6 +1,19 @@
+# v1.2.0（2026-12-06）
+
+首个统一 `graph_v3` + 可选程序性记忆（MemP）稳定正式版（基于 `v1.2.0-rc.1` 演进并完成跨仓双基准与盲测验收）：
+
+- **主链路统一与瘦身**：`repoagent` 主命令与 `repoagent.web` 均切至 `graph_v3` 驱动，清理 34 个旧版遗留模块；统一英文 `v2` 主提示词、并行工具调用引导与 `find_definitions → query_relations` 衔接，新增 `--prompt-profile v2|legacy` 与 `--max-tool-calls` 参数透传。
+- **程序性记忆（MemP）全栈实现与 `v7` 全局种子库**：新增 `repoagent.graph_v3.memory` 包与 `repoagent memory` 子命令（`train / build / retrieve / list / inspect / export / import / stats / prune`），支持 `proceduralization`、`global / repo / layered` 作用域、原生 `sqlite-vec` + 可插拔 `LocalOnnxEmbedder` / `OpenAICompatibleEmbedder`、证据引导更新、单条精准召回门控（`vector_min_score=0.48` / `second_entry_min_score=0.58`）与防漂移去领域化蒸馏；内置 49 条 0 泄露 `v7` 全局种子库 [config/memp-global-seed.json](config/memp-global-seed.json)。
+- **自由 Markdown 双外壳与 KV 前缀缓存保活（P1 + P4）**：问答主链路升级为自由 Markdown `<section id="P#" evidence="E#">...</section>` 协议（围栏感知解析、保留 JSON 向后兼容与宿主级 `validate_citations()` 强校验）与文末合并去重 `## Sources` 渲染；保持无工具终轮 `tool_choice="auto"` + `host_control` 显式收尾（终轮 KV 前缀缓存命中率 `~95%`）。
+- **静态代码图谱与检索优先级升级（P2 + P5）**：
+  - `find_text` 支持 `regex`、`case_sensitive` 与 `output_mode="files"`；`read_lines` 批量预算扩至 `36 KB`；
+  - `bindings.py` + `syntax.py`（`INDEX_RULES = graph-facts-5/structure-2/fts-1`）支持沿 `INHERITS` 继承链解析 `self`/`cls`/`this` 跨基类/Mixin 调用与 Python `__init__.py` re-export / 子模块穿透；
+  - `explore_behavior` 扩展至 2 跳 `out` + 1 跳 `in`、28 KB / 220 行 / 6 文件窗口与 `related_files`；引入无硬编码目录名的跨顶层目录入度核心根识别（`core_roots()`）、方向感知 `edge_rows` 排序、多起点 round-robin `walk`、防通用词刷屏的 `anchors()` 与 28 KB 边驱动原子成对 `relations + definitions` 写入。
+- **解析与执行容错**：新增 `response_markup.py` / `response_json.py` 确定性容错恢复、尾段 `## Summary` 证据继承、`MAX_FORMAT_RETRIES = 2` 格式重试，以及 `invalid_model_tool_arguments` 洁净可恢复重试（不污染协议续写状态）。
+
 # v1.2.0-rc.1（2026-12-02）
 
-本候选沿用图谱 v3.8 的实现，按公开产品版本线重新编号。评测所用源码提交和 wheel 摘要见 [评测基线](SNAPSHOT.json)。
+本候选沿用图谱 v3.8 的实现，按公开产品版本线重新编号。评测所用源码提交和 wheel 摘要归档于标签 `v1.2.0-rc.1` 的 `SNAPSHOT.json`。
 
 - 提供固定提交读取、SQLite 静态代码图谱和可选向量检索。
 - 图谱 Agent 使用六个只读工具，各自说明功能与适用场景。
