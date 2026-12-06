@@ -1038,7 +1038,7 @@ def test_find_definitions_include_source_and_omitted_gap_markers(tmp_path):
         assert exp["result"]["mode"] == "broad"
         assert len(json_text(exp["result"]).encode()) <= MAX_BYTES
 
-        exp_focused = session.call(
+        exp_focused = InvestigationSession(root, inv).call(
             "explore_behavior",
             {
                 "question": "How does create_session build headers?",
@@ -1065,5 +1065,31 @@ def test_find_definitions_include_source_and_omitted_gap_markers(tmp_path):
         assert exp_scoped["ok"], exp_scoped
         assert exp_scoped["result"]["mode"] == "focused"
         assert len(json_text(exp_scoped["result"]).encode()) <= FOCUSED_MAX_BYTES
+
+        # 5. Second explore_behavior in same session auto-switches to focused mode,
+        # deduplicates already-shown lines, and emits follow_up_hint on broad first call.
+        assert "follow_up_hint" in exp["result"]
+        assert "E#" in exp["result"]["follow_up_hint"]
+        exp_followup = session.call(
+            "explore_behavior",
+            {
+                "question": "What does Client.submit do with payload?",
+                "keywords": ["submit", "payload"],
+            },
+        )
+        assert exp_followup["ok"], exp_followup
+        assert exp_followup["result"]["mode"] == "focused"
+        assert len(json_text(exp_followup["result"]).encode()) <= FOCUSED_MAX_BYTES
+        first_lines = {
+            (w["path"], row["line"])
+            for w in exp["result"]["windows"]
+            for row in w["lines"]
+        }
+        followup_lines = {
+            (w["path"], row["line"])
+            for w in exp_followup["result"]["windows"]
+            for row in w["lines"]
+        }
+        assert not (first_lines & followup_lines), "follow-up explore should skip already-shown lines"
 
 

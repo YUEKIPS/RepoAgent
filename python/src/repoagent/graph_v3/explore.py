@@ -25,7 +25,7 @@ WINDOW_MAX_STEP_LINES = 38
 FOCUSED_WINDOW_MAX_STEP_LINES = 80
 WINDOWS_TAIL_RESERVE_BYTES = 4096
 FOCUSED_TAIL_RESERVE_BYTES = 3072
-OMITTED_RESERVE_BYTES = 512
+OMITTED_RESERVE_BYTES = 768
 CORE_RRF_BOOST = 1.15
 ANCHOR_QUESTION_MAX_FREQ = 12
 ANCHOR_PER_NAME_PASS1 = 2
@@ -353,26 +353,72 @@ def _expand_class_seeds(inv, seed, question, keywords, scope):
     return walk_seed, seed_rank
 
 
+def _build_follow_up_hint(response):
+    rel_names = []
+    for rf in response.get("related_files") or []:
+        p = rf.get("path", "")
+        if p:
+            name = p.rsplit("/", 1)[-1]
+            if name not in rel_names:
+                rel_names.append(name)
+        if len(rel_names) >= 3:
+            break
+    om_names = []
+    for entries in (response.get("omitted_symbols") or {}).values():
+        for ent in entries:
+            sym = ent.split(":", 1)[0]
+            if sym and sym not in om_names:
+                om_names.append(sym)
+            if len(om_names) >= 3:
+                break
+        if len(om_names) >= 3:
+            break
+    parts = []
+    if rel_names:
+        parts.append("related_files: " + ", ".join(rel_names))
+    if om_names:
+        parts.append("omitted: " + ", ".join(om_names))
+    if parts:
+        return (
+            "Windows above are registered as citable E# evidence — cite them directly. "
+            f"Unshown ({'; '.join(parts)}): call explore_behavior again with a sub-topic/keywords "
+            "for compact 16KB drill-down, or find_definitions(name=..., include_source=true)."
+        )
+    if response.get("windows"):
+        return "Windows above are registered as citable E# evidence — cite their E# IDs directly."
+    return None
+
+
 def explore(
-    inv, question, keywords, symbol_ids, scope, *, use_vectors=True, expand=True
+    inv,
+    question,
+    keywords,
+    symbol_ids,
+    scope,
+    *,
+    use_vectors=True,
+    expand=True,
+    focused=None,
+    seen_lines=None,
 ):
-    focused = bool(symbol_ids or scope)
-    max_bytes = FOCUSED_MAX_BYTES if focused else MAX_BYTES
-    max_lines = FOCUSED_MAX_LINES if focused else MAX_LINES
-    max_files = FOCUSED_MAX_FILES if focused else MAX_FILES
-    max_related = FOCUSED_MAX_RELATED_FILES if focused else MAX_RELATED_FILES
-    exact_span = FOCUSED_WINDOW_EXACT_SPAN if focused else WINDOW_EXACT_SPAN
+    is_focused = bool(symbol_ids or scope) if focused is None else bool(focused)
+    prior_seen = seen_lines or set()
+    max_bytes = FOCUSED_MAX_BYTES if is_focused else MAX_BYTES
+    max_lines = FOCUSED_MAX_LINES if is_focused else MAX_LINES
+    max_files = FOCUSED_MAX_FILES if is_focused else MAX_FILES
+    max_related = FOCUSED_MAX_RELATED_FILES if is_focused else MAX_RELATED_FILES
+    exact_span = FOCUSED_WINDOW_EXACT_SPAN if is_focused else WINDOW_EXACT_SPAN
     max_step_lines = (
-        FOCUSED_WINDOW_MAX_STEP_LINES if focused else WINDOW_MAX_STEP_LINES
+        FOCUSED_WINDOW_MAX_STEP_LINES if is_focused else WINDOW_MAX_STEP_LINES
     )
     tail_reserve = (
-        FOCUSED_TAIL_RESERVE_BYTES if focused else WINDOWS_TAIL_RESERVE_BYTES
+        FOCUSED_TAIL_RESERVE_BYTES if is_focused else WINDOWS_TAIL_RESERVE_BYTES
     )
-    chunk_limit = 6 if symbol_ids else (10 if focused else 16)
+    chunk_limit = 6 if symbol_ids else (10 if is_focused else 16)
 
     response = dict(
         status="index_not_ready",
-        mode="focused" if focused else "broad",
+        mode="focused" if is_focused else "broad",
         anchors=[],
         candidates=[],
         definitions=[],
@@ -478,7 +524,7 @@ def explore(
             (
                 target["path"],
                 target["start_line"],
-                min(target["start_line"] + (24 if focused else 16), target["end_line"]),
+                min(target["start_line"] + (24 if is_focused else 16), target["end_line"]),
                 "related_definition",
             )
         )
@@ -488,7 +534,7 @@ def explore(
                 (
                     src_node["path"],
                     src_node["start_line"],
-                    min(src_node["start_line"] + (24 if focused else 16), src_node["end_line"]),
+                    min(src_node["start_line"] + (24 if is_focused else 16), src_node["end_line"]),
                     "caller_or_subclass",
                 )
             )
@@ -527,7 +573,7 @@ def explore(
         new_lines = [
             line
             for line in range(start, min(end, len(lines), start + max_step_lines) + 1)
-            if (path, line) not in used_lines
+            if (path, line) not in used_lines and (path, line) not in prior_seen
         ][: max_lines - len(used_lines)]
         if not new_lines:
             continue
@@ -588,6 +634,21 @@ def explore(
         lnums = [row["line"] for row in win["lines"]]
         if lnums:
             shown_by_path[win["path"]].append((min(lnums), max(lnums)))
+    if prior_seen:
+        prior_by_path: dict[str, list[int]] = defaultdict(list)
+        for p, ln in prior_seen:
+            if p in shown_by_path:
+                prior_by_path[p].append(ln)
+        for p, lns in prior_by_path.items():
+            lns.sort()
+            s = e = lns[0]
+            for ln in lns[1:]:
+                if ln <= e + 1:
+                    e = ln
+                else:
+                    shown_by_path[p].append((s, e))
+                    s = e = ln
+            shown_by_path[p].append((s, e))
     omitted_map = {}
     for wpath, intervals in shown_by_path.items():
         omitted = inv.omitted_symbols_for_file(
@@ -632,6 +693,11 @@ def explore(
                 break
         if not response["omitted_symbols"]:
             del response["omitted_symbols"]
+    hint = _build_follow_up_hint(response)
+    if hint:
+        response["follow_up_hint"] = hint
+        if not fits(response, max_bytes=max_bytes):
+            del response["follow_up_hint"]
     remaining_nodes = sorted(
         (node for sid, node in nodes.items() if sid not in available),
         key=lambda node: (

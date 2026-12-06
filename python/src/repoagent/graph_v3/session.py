@@ -119,10 +119,10 @@ SCHEMAS = {
         ),
     ),
     "explore_behavior": (
-        "Hybrid search: defs, relations, snippets, related_files, omitted_symbols (compact with path/symbol_ids).",
+        "Hybrid search: defs, relations, snippets, related_files, omitted_symbols (16KB focused on follow-up or path/symbol_ids).",
         object_schema(
             {
-                "question": {"type": "string", "minLength": 1, "maxLength": 2400, "description": "Question (required)"},
+                "question": {"type": "string", "minLength": 1, "maxLength": 2400, "description": "Topic/sub-question (re-call per subsystem)"},
                 "keywords": {
                     "type": "array",
                     "maxItems": 8,
@@ -258,13 +258,21 @@ def schemas_for(prompt_profile: str = "v2"):
     return LEGACY_SCHEMAS if prompt_profile == "legacy" else SCHEMAS
 
 
-def registry_for(investigation, *, prompt_profile: str = "v2"):
+def registry_for(investigation, *, prompt_profile: str = "v2", explore_context=None):
     registry = ToolRegistry()
 
-    def wrap(handler):
+    def wrap(tool_name, handler):
         def invoke(**arguments):
             try:
-                result = handler(**arguments)
+                if tool_name == "explore_behavior" and explore_context is not None:
+                    prior_explores, seen_lines = explore_context()
+                    result = handler(
+                        **arguments,
+                        focused=True if prior_explores > 0 else None,
+                        seen_lines=seen_lines or None,
+                    )
+                else:
+                    result = handler(**arguments)
             except ValueError as error:
                 raise ToolParameterError("Invalid investigation arguments") from error
             return investigation.describe() | result
@@ -277,7 +285,7 @@ def registry_for(investigation, *, prompt_profile: str = "v2"):
                 name,
                 description,
                 schema,
-                wrap(getattr(investigation, name)),
+                wrap(name, getattr(investigation, name)),
                 binding={"protocol": CONTRACT_VERSION},
             )
         )
@@ -293,7 +301,11 @@ class InvestigationSession:
             raise ValueError(f"invalid_prompt_profile: {prompt_profile}")
         self.id = session
         self.prompt_profile = prompt_profile
-        self.registry = registry_for(investigation, prompt_profile=prompt_profile)
+        self.registry = registry_for(
+            investigation,
+            prompt_profile=prompt_profile,
+            explore_context=self._explore_context,
+        )
         self.dispatcher = Dispatcher(investigation, registry=self.registry)
         self.investigation = investigation
         binding = digest(
@@ -317,6 +329,63 @@ class InvestigationSession:
 
     def close(self):
         self.db.close()
+
+    def _explore_context(self):
+        prior_explores = 0
+        seen: set[tuple[str, int]] = set()
+        rows = self.db.execute(
+            """SELECT name, result FROM event WHERE session=?
+            AND state IN ('settled','reused') AND result IS NOT NULL""",
+            (self.id,),
+        ).fetchall()
+        for row in rows:
+            name = row["name"]
+            if name == "explore_behavior":
+                prior_explores += 1
+            if name not in {"explore_behavior", "read_lines", "find_definitions"}:
+                continue
+            try:
+                outer = json.loads(row["result"])
+            except ValueError:
+                continue
+            inner = outer.get("result") if isinstance(outer, dict) else None
+            if not isinstance(inner, dict):
+                continue
+            if name == "explore_behavior":
+                for win in inner.get("windows") or ():
+                    p = win.get("path") if isinstance(win, dict) else None
+                    if not p:
+                        continue
+                    for lrow in win.get("lines") or ():
+                        ln = lrow.get("line") if isinstance(lrow, dict) else None
+                        if isinstance(ln, int):
+                            seen.add((p, ln))
+            elif name == "read_lines":
+                for item in inner.get("items") or ():
+                    if (
+                        isinstance(item, dict)
+                        and item.get("status") == "matched"
+                        and item.get("path")
+                        and isinstance(item.get("start_line"), int)
+                        and isinstance(item.get("end_line"), int)
+                    ):
+                        p = item["path"]
+                        for ln in range(item["start_line"], item["end_line"] + 1):
+                            seen.add((p, ln))
+            elif name == "find_definitions":
+                for item in inner.get("items") or ():
+                    src = item.get("source") if isinstance(item, dict) else None
+                    if (
+                        isinstance(src, dict)
+                        and src.get("status") == "matched"
+                        and src.get("path")
+                        and isinstance(src.get("start_line"), int)
+                        and isinstance(src.get("end_line"), int)
+                    ):
+                        p = src["path"]
+                        for ln in range(src["start_line"], src["end_line"] + 1):
+                            seen.add((p, ln))
+        return prior_explores, seen
 
     def call(self, name, arguments, call_id=None):
         identifier = call_id or uuid4().hex

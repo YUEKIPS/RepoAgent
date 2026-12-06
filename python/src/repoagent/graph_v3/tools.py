@@ -892,9 +892,24 @@ class Investigation:
             result["omitted_symbols"] = omitted_by_path
         return result
 
-    def explore_behavior(self, question, keywords=None, symbol_ids=None, path=""):
+    def explore_behavior(
+        self,
+        question,
+        keywords=None,
+        symbol_ids=None,
+        path="",
+        *,
+        focused=None,
+        seen_lines=None,
+    ):
         from .explore import explore
 
         return explore(
-            self, question, keywords or [], symbol_ids or [], path_value(path)
+            self,
+            question,
+            keywords or [],
+            symbol_ids or [],
+            path_value(path),
+            focused=focused,
+            seen_lines=seen_lines,
         )
