@@ -22,6 +22,11 @@ CORE_RRF_BOOST = 1.15
 ANCHOR_QUESTION_MAX_FREQ = 12
 ANCHOR_PER_NAME_PASS1 = 2
 REL_PER_SEED_KIND_PASS1 = 2
+CLASS_SEED_KINDS = frozenset({"class", "struct", "interface", "trait"})
+METHOD_CHILD_KINDS = ("method", "function", "constructor")
+MAX_CLASS_SEEDS_TO_EXPAND = 4
+MAX_METHODS_PER_CLASS_SEED = 3
+MAX_WALK_SEEDS = 16
 
 
 def lexical(inv, query, scope, limit):
@@ -214,8 +219,8 @@ def add_item(payload, group, item, *, reserve=0):
     return False
 
 
-def _interleave_relations(inv, out_rels, in_rels, nodes, seed):
-    seed_rank = {sid: idx for idx, sid in enumerate(seed)}
+def _interleave_relations(inv, out_rels, in_rels, nodes, seed_rank):
+    default_rank = len(seed_rank)
     has_core = bool(inv.core_roots())
 
     def rank(edge, *, is_in):
@@ -230,17 +235,19 @@ def _interleave_relations(inv, out_rels, in_rels, nodes, seed):
         s_rank = seed_rank.get(
             anchor_seed,
             seed_rank.get(
-                edge["source"], seed_rank.get(edge["target"], len(seed))
+                edge["source"], seed_rank.get(edge["target"], default_rank)
             ),
         )
         kind_rank = (
             0 if edge["kind"] == "CALLS" else (1 if edge["kind"] == "INHERITS" else 2)
         )
+        self_loop = edge["source"] == edge["target"]
         cross_file = src_path != dst_path
         return (
             not both_core,
             not any_core,
             edge["kind"] not in BEHAVIORAL_EDGES,
+            self_loop,
             s_rank,
             kind_rank,
             not cross_file,
@@ -254,13 +261,16 @@ def _interleave_relations(inv, out_rels, in_rels, nodes, seed):
         sorted_edges = sorted(edges, key=lambda edge: rank(edge, is_in=is_in))
         primary, overflow = [], []
         counts = defaultdict(int)
+        seen_pairs = set()
         for edge in sorted_edges:
             anchor_seed = edge["target"] if is_in else edge["source"]
             bucket = (anchor_seed, edge["kind"])
-            if counts[bucket] >= REL_PER_SEED_KIND_PASS1:
+            pair_key = (edge["kind"], edge["source"], edge["target"])
+            if counts[bucket] >= REL_PER_SEED_KIND_PASS1 or pair_key in seen_pairs:
                 overflow.append(edge)
                 continue
             counts[bucket] += 1
+            seen_pairs.add(pair_key)
             primary.append(edge)
         return primary + overflow
 
@@ -272,6 +282,67 @@ def _interleave_relations(inv, out_rels, in_rels, nodes, seed):
             if edge is not None:
                 seen.setdefault(edge["id"], edge)
     return list(seen.values())
+
+
+def _token_parts(text):
+    parts = set()
+    for tok in ANCHORS.findall(text):
+        low = tok.lower()
+        if len(low) > 2:
+            parts.add(low)
+        for piece in re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", tok).lower()):
+            if len(piece) > 2:
+                parts.add(piece)
+    return parts
+
+
+def _expand_class_seeds(inv, seed, question, keywords, scope):
+    """Bridge class-level seeds to key contained methods so method CALLS edges are walked."""
+    seed_rank = {sid: idx for idx, sid in enumerate(seed)}
+    walk_seed = list(seed)
+    seed_nodes = {node["symbol_id"]: node for node in inv.nodes(seed)}
+    q_tokens = _token_parts(" ".join([question, *keywords]))
+    expanded_classes = 0
+    placeholders = ",".join("?" for _ in METHOD_CHILD_KINDS)
+    for idx, sid in enumerate(seed):
+        if expanded_classes >= MAX_CLASS_SEEDS_TO_EXPAND or len(walk_seed) >= MAX_WALK_SEEDS:
+            break
+        node = seed_nodes.get(sid)
+        if node is None or node["kind"] not in CLASS_SEED_KINDS:
+            continue
+        expanded_classes += 1
+        rows = list(
+            inv.graph.execute(
+                f"""SELECT id,name,line,end_line FROM node
+                WHERE path=? AND parent=? AND kind IN ({placeholders})
+                ORDER BY line,col,id""",
+                (node["path"], sid, *METHOD_CHILD_KINDS),
+            )
+        )
+        if not rows:
+            continue
+        scored = []
+        for row in rows:
+            mid = row["id"]
+            if mid in seed_rank:
+                continue
+            name = row["name"]
+            m_tokens = _token_parts(name)
+            overlap = len(m_tokens & q_tokens)
+            is_dunder = name.startswith("__") and name.endswith("__") and name != "__init__"
+            is_private = name.startswith("_") and not name.startswith("__")
+            span = max(0, row["end_line"] - row["line"])
+            scored.append((overlap == 0, -overlap, is_dunder, is_private, -span, row["line"], mid))
+        scored.sort()
+        added = 0
+        for item in scored:
+            if added >= MAX_METHODS_PER_CLASS_SEED or len(walk_seed) >= MAX_WALK_SEEDS:
+                break
+            mid = item[-1]
+            walk_seed.append(mid)
+            seed_rank[mid] = idx
+            added += 1
+    return walk_seed, seed_rank
 
 
 def explore(
@@ -302,10 +373,11 @@ def explore(
             + [row["symbol"] for row in chunks if row["symbol"]]
         )
     )[:10]
-    out_rels, in_rels, all_ids = [], [], seed
-    if seed and expand:
+    walk_seed, seed_rank = _expand_class_seeds(inv, seed, question, keywords, scope)
+    out_rels, in_rels, all_ids = [], [], walk_seed
+    if walk_seed and expand:
         out_rels, out_ids, _, _, out_trunc = inv.walk(
-            seed,
+            walk_seed,
             ("CALLS", "IMPORTS", "INHERITS"),
             "out",
             2,
@@ -313,7 +385,7 @@ def explore(
             edge_limit=128,
         )
         in_rels, in_ids, _, _, in_trunc = inv.walk(
-            seed,
+            walk_seed,
             ("CALLS", "INHERITS"),
             "in",
             1,
@@ -327,8 +399,8 @@ def explore(
         for node in inv.nodes(all_ids)
         if file_scope(node["path"], scope)
     }
-    relations = _interleave_relations(inv, out_rels, in_rels, nodes, seed)
-    seed_set = set(seed)
+    relations = _interleave_relations(inv, out_rels, in_rels, nodes, seed_rank)
+    seed_set = set(walk_seed)
     explicit_set = set(symbol_ids)
     has_core = bool(inv.core_roots())
     primary_exact = [

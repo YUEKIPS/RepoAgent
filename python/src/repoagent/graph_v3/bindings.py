@@ -230,7 +230,7 @@ class Project:
             name = ref.imported
         if files and name and name not in {"*", "**"}:
             if language in JS:
-                return [
+                direct = [
                     node
                     for f in files
                     for export, local in self.files[f].exports
@@ -238,6 +238,47 @@ class Project:
                     for node in self.by_path[f]
                     if node.name == local and node.parent == self.file_nodes[f].id
                 ]
+                if direct or _depth >= 3:
+                    return direct
+                visited = set() if _visited is None else set(_visited)
+                reexported = []
+                for f in files:
+                    visit_key = (f, name)
+                    if visit_key in visited:
+                        continue
+                    visited.add(visit_key)
+                    exported_locals = {
+                        local
+                        for export, local in self.files[f].exports
+                        if export == name
+                    }
+                    for imp in self.imports.get(f, ()):
+                        if imp.owner:
+                            continue
+                        if imp.qualifier == "reexport":
+                            if imp.alias == name:
+                                reexported.extend(
+                                    self.imported_nodes(
+                                        f, imp, _depth=_depth + 1, _visited=visited
+                                    )
+                                )
+                            elif imp.alias == "*" and imp.imported == "*":
+                                reexported.extend(
+                                    self.imported_nodes(
+                                        f,
+                                        imp,
+                                        tail=name,
+                                        _depth=_depth + 1,
+                                        _visited=visited,
+                                    )
+                                )
+                        elif imp.alias in exported_locals:
+                            reexported.extend(
+                                self.imported_nodes(
+                                    f, imp, _depth=_depth + 1, _visited=visited
+                                )
+                            )
+                return reexported
             direct = [
                 node
                 for f in files
