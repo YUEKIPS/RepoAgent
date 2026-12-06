@@ -54,7 +54,7 @@ INSTRUCTION = (
     "- Distinguish explicit wiring from framework conventions (theme/plugin/loader defaults); say 'not explicitly configured here' instead of unused.\n"
     "## Strategy\n"
     "- Call independent tools in parallel.\n"
-    "- Unknown flow -> explore_behavior; named symbol -> find_definitions(name=..., include_source=true) for 1-call source+relations, or find_definitions->query_relations (out=callees/base classes, in=callers/subclasses).\n"
+    "- Open with explore_behavior (skip list_files for flows); reuse with path/symbol_ids for compact drill-down. Named symbol -> find_definitions(name=..., include_source=true) or query_relations (out=callees/base classes, in=callers/subclasses).\n"
     "- Check omitted_symbols in explore_behavior/read_lines/find_definitions to avoid skipping methods between ranges.\n"
     "- For architecture/rationale/build/docs, after core defs/defaults/branches, check key callers/configs or 1-2 tests (skip changelogs unless asked).\n"
     "## Output\n"
@@ -87,8 +87,8 @@ MODEL_TOOL_DESCRIPTIONS = {
         "use_when": "Batch located spans; check omitted_symbols & next_cursor for skipped methods.",
     },
     "explore_behavior": {
-        "functionality": "Hybrid search -> defs, 2-hop out/1-hop in relations, snippets, related_files, omitted_symbols.",
-        "use_when": "First choice for unknown flows (no symbol_id needed first); follow relations, related_files, omitted_symbols.",
+        "functionality": "Hybrid search -> defs, 2-hop out/1-hop in relations, snippets, related_files, omitted_symbols (16KB compact w/ path/symbol_ids).",
+        "use_when": "Open here for flows (no symbol_id needed first); reuse with path/symbol_ids for compact drill-down; check omitted_symbols.",
     },
 }
 

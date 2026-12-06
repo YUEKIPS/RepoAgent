@@ -1026,13 +1026,44 @@ def test_find_definitions_include_source_and_omitted_gap_markers(tmp_path):
         omitted = (rl.get("omitted_symbols") or {}).get("src/pkg/client.py") or []
         assert omitted and omitted[0].startswith("Client.create_session:9-11"), omitted
 
-        # 4. explore_behavior stays within MAX_BYTES and preserves valid structure.
+        # 4. explore_behavior broad vs focused mode (symbol_ids / path) stays within budgets.
+        from repoagent.graph_v3.explore import FOCUSED_MAX_BYTES
+
         session = InvestigationSession(root, inv)
         exp = session.call(
             "explore_behavior",
             {"question": "How does Client authenticate sessions and submit payloads?"},
         )
         assert exp["ok"], exp
+        assert exp["result"]["mode"] == "broad"
         assert len(json_text(exp["result"]).encode()) <= MAX_BYTES
+
+        exp_focused = session.call(
+            "explore_behavior",
+            {
+                "question": "How does create_session build headers?",
+                "symbol_ids": [item["symbol_id"]],
+            },
+        )
+        assert exp_focused["ok"], exp_focused
+        assert exp_focused["result"]["mode"] == "focused"
+        assert len(json_text(exp_focused["result"]).encode()) <= FOCUSED_MAX_BYTES
+        win_text = "\n".join(
+            row["text"]
+            for w in exp_focused["result"]["windows"]
+            for row in w["lines"]
+        )
+        assert "build_headers(self.token)" in win_text
+
+        exp_scoped = session.call(
+            "explore_behavior",
+            {
+                "question": "How are auth headers built?",
+                "path": "src/pkg/auth.py",
+            },
+        )
+        assert exp_scoped["ok"], exp_scoped
+        assert exp_scoped["result"]["mode"] == "focused"
+        assert len(json_text(exp_scoped["result"]).encode()) <= FOCUSED_MAX_BYTES
 
 

@@ -119,7 +119,7 @@ SCHEMAS = {
         ),
     ),
     "explore_behavior": (
-        "Hybrid search: defs, 2-hop out/1-hop in relations, snippets, related_files, omitted_symbols.",
+        "Hybrid search: defs, relations, snippets, related_files, omitted_symbols (compact with path/symbol_ids).",
         object_schema(
             {
                 "question": {"type": "string", "minLength": 1, "maxLength": 2400, "description": "Question (required)"},
