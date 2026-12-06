@@ -126,10 +126,14 @@ def decode_chat_completion(result, request, record, config, native_thinking):
                 try:
                     arguments = json.loads(item.function.arguments)
                 except (json.JSONDecodeError, TypeError):
-                    # 无法构造受校验的工具观测，不能伪造tool消息后继续思考链。
+                    # 无法构造受校验的工具观测，不能把悬空的 tool_calls 追加进思考链。
+                    protocol_state = None
                     raise ModelServiceError(
                         code="invalid_model_tool_arguments"
                     ) from None
+                if not isinstance(arguments, dict):
+                    protocol_state = None
+                    raise ModelServiceError(code="invalid_model_tool_arguments")
                 calls.append(
                     ToolCall(
                         call_id=item.id,

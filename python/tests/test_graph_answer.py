@@ -882,3 +882,70 @@ def test_recovered_answer_matches_question_language():
         zh_empty, original, {"P1": "unknown_evidence_id", "P2": "missing_paragraph_evidence"}, {}, {}
     )
     assert captured["limitations"] == [INSUFFICIENT_SOURCE]
+
+
+def test_invalid_model_tool_arguments_retries_without_polluting_protocol_state(prepared_graph):
+    from types import SimpleNamespace
+
+    from repoagent.execution.contracts import ModelCallRecord
+    from repoagent.graph_v3.answer import TOOL_ARGS_RETRY_INSTRUCTION
+    from repoagent.models.chat_response import decode_chat_completion
+
+    # 1. decode_chat_completion drops protocol_state on malformed or non-object tool arguments.
+    cfg = model_config()
+    req = SimpleNamespace(
+        stage="act",
+        available_tools=[{"name": "read_lines"}],
+    )
+    for bad_args in ('{"path": "broken', "[]"):
+        msg = SimpleNamespace(
+            content=None,
+            reasoning_content="thinking",
+            tool_calls=[
+                SimpleNamespace(
+                    id="c_bad",
+                    type="function",
+                    function=SimpleNamespace(name="read_lines", arguments=bad_args),
+                )
+            ],
+        )
+        completion = SimpleNamespace(
+            model="deepseek-flash",
+            id="resp-1",
+            usage=None,
+            choices=[SimpleNamespace(finish_reason="tool_calls", message=msg)],
+        )
+        with pytest.raises(ModelServiceError) as exc:
+            decode_chat_completion(
+                completion,
+                req,
+                ModelCallRecord(provider="deepseek", requested_model="deepseek-flash"),
+                cfg,
+                native_thinking="default",
+            )
+        assert exc.value.code == "invalid_model_tool_arguments"
+        assert exc.value.protocol_state is None
+
+    # 2. GraphAnswerTurn retries invalid_model_tool_arguments with tools still enabled and recovers cleanly.
+    root, snapshot, _ = prepared_graph
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "tool-arg-retry")) as session,
+    ):
+        answers = GraphAnswers(session)
+        model = ScriptedModel(
+            [
+                ModelServiceError(code="invalid_model_tool_arguments"),
+                read("c1", "checkout.py", 1, 5),
+                answer("E1", "Recovered cleanly after malformed tool arguments."),
+            ]
+        )
+        out = answers.ask("How does check work?", model)
+        assert out["execution_status"] == "SUCCEEDED", out
+        assert "Recovered cleanly" in out["answer"]
+        assert len(model.requests) == 3
+        assert model.requests[0].available_tools and model.requests[1].available_tools
+        assert any(
+            note.get("instruction") == TOOL_ARGS_RETRY_INSTRUCTION
+            for note in model.requests[1].observation_notes
+        )

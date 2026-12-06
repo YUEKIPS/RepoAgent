@@ -161,7 +161,13 @@ NO_TOOLS_INSTRUCTION = (
     'return the final `<section id="P#" evidence="E#">...</section>` answer directly using only the source evidence already read.'
 )
 
+TOOL_ARGS_RETRY_INSTRUCTION = (
+    "Your previous tool call arguments were not valid JSON objects and were rejected before execution. "
+    'Re-emit valid JSON tool call arguments (or answer directly in `<section id="P#" evidence="E#">...</section>` format if you already have enough evidence).'
+)
+
 MAX_FORMAT_RETRIES = 2
+MAX_TOOL_ARG_RETRIES = 2
 _SUMMARY_HEADING_RE = re.compile(r"^#{1,3}\s+summary\b", re.IGNORECASE)
 
 
@@ -636,6 +642,8 @@ class GraphAnswerTurn:
         initial_issues = {}
         format_notice = None
         format_attempts = 0
+        tool_arg_notice = None
+        tool_arg_attempts = 0
         hard_no_tools = False
         while True:
             budget = self.limits.max_model_requests - model.usage.model_requests
@@ -669,10 +677,27 @@ class GraphAnswerTurn:
                     allow_tools=allow_tools,
                     feedback=feedback,
                     format_notice=format_notice,
+                    tool_arg_notice=tool_arg_notice,
                     hard_no_tools=hard_no_tools,
                     stop_reason=stop_reason,
                 )
             except ModelServiceError as error:
+                if (
+                    error.code == "invalid_model_tool_arguments"
+                    and tool_arg_attempts < MAX_TOOL_ARG_RETRIES
+                    and model.usage.model_requests < self.limits.max_model_requests
+                ):
+                    try:
+                        model.ensure_healthy()
+                    except ModelServiceError:
+                        raise error from None
+                    tool_arg_attempts += 1
+                    self.format_retries += 1
+                    tool_arg_notice = {
+                        "instruction": TOOL_ARGS_RETRY_INSTRUCTION,
+                        "validation_errors": ["invalid_model_tool_arguments"],
+                    }
+                    continue
                 if (
                     error.code == "unexpected_model_response"
                     and not allow_tools
@@ -717,10 +742,12 @@ class GraphAnswerTurn:
                 if original is None or not (invalid_format or error.code in {
                     "context_window", "input_estimate", "output_tokens", "request_timeout",
                     "model_output_truncated", "unexpected_model_response",
+                    "invalid_model_tool_arguments",
                 }):
                     raise
                 return self.recovered_answer(original, initial_issues, {}, initial_view)
             format_notice = None
+            tool_arg_notice = None
             calls = response.tool_calls or (
                 [response.tool_call] if response.tool_call else []
             )
@@ -867,10 +894,12 @@ class GraphAnswerTurn:
         allow_tools,
         feedback,
         format_notice,
+        tool_arg_notice=None,
         hard_no_tools=False,
         stop_reason=None,
     ):
         schemas = self.schemas if allow_tools else []
+        notes = [note for note in (format_notice, tool_arg_notice) if note is not None]
         while True:
             request = ModelRequest(
                 stage="act",
@@ -886,7 +915,7 @@ class GraphAnswerTurn:
                 retrieval_stop_reason=stop_reason,
                 session_messages=self.previous,
                 procedural_memory=self.procedural_memory,
-                observation_notes=[format_notice] if format_notice is not None else [],
+                observation_notes=notes,
                 repair_feedback=feedback,
                 remaining_model_requests=self.limits.max_model_requests
                 - model.usage.model_requests,
