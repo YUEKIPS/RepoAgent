@@ -151,10 +151,10 @@ DEEPSEEK_API_KEY=你的API密钥
 ### 3. 启动
 
 ```powershell
-.\.venv\Scripts\python.exe -m repoagent.web --model-config config/model.json --env-file .env --initial-model-source live --output-dir work/web-snapshot-0.14.5 --usage-ledger work/web-snapshot-0.14.5/usage.sqlite3 --port 8765
+.\.venv\Scripts\python.exe -m repoagent.web --model-config config/model.json --env-file .env --initial-model-source live --output-dir work/web-graph-v3 --usage-ledger work/web-graph-v3/usage.sqlite3 --port 8765
 ```
 
-在浏览器打开 **http://127.0.0.1:8765/**。按 `Ctrl+C` 停止；再次使用同一命令启动即可沿用数据。端口已被占用时，可把 `--port` 改为其他空闲端口。
+如需直接挂载本地 Git 仓库，可追加 `--repo demo=./example-repository`（可重复指定多个）。在浏览器打开 **http://127.0.0.1:8765/**。按 `Ctrl+C` 停止；再次使用同一命令启动即可沿用数据。端口已被占用时，可把 `--port` 改为其他空闲端口。
 
 服务仅监听本机地址。启动本身不会调用模型；提问时，问题、所需历史与选中的源码会发送给配置的模型服务，费用由该 API 账户承担。
 
@@ -170,7 +170,7 @@ DEEPSEEK_API_KEY=你的API密钥
 ## 不配置密钥，先看界面
 
 ```powershell
-.\.venv\Scripts\python.exe -m repoagent.web --mock-script examples/offline.json --output-dir work/offline-snapshot-0.14.5 --port 8766
+.\.venv\Scripts\python.exe -m repoagent.web --mock-script examples/offline.json --output-dir work/offline-graph-v3 --port 8766
 ```
 
 打开 **http://127.0.0.1:8766/**。此模式使用预设响应，不具备任意问题的理解能力，也不调用模型；初始仓库池为空。主动添加仓库仍会访问 GitHub。
@@ -193,23 +193,16 @@ GitHub 令牌和模型密钥应分别配置。令牌不会将产品的访问范�
 
 ## 数据与隐私
 
-- 对话、源码缓存、引用、检查点和用量记录保存在启动命令指定的 `work/web-snapshot-0.14.5` 中，不包含在本仓库中。
+- 对话、源码缓存、引用、检查点和用量记录保存在启动命令指定的 `work/web-graph-v3` 中，不包含在本仓库中。
 - 备份前先停止服务，再复制完整数据目录；不同服务不要共用一个数据目录。
 - 不要提交 `.env`、实际配置、运行数据或日志；项目的 `.gitignore` 已排除常见路径。
 - 升级时使用与版本匹配的数据目录；本版不自动迁移旧版本数据库。
 - 流式内容在引用检查和保存完成前属于草稿。请求用量未知时不会自动重复发送；自动继续默认关闭。
 
-## 可选扩展
-
-支持通过 MCP 接入外部工具，以及加载文本 Skill。默认不启用扩展。
-
-复制 `config/extensions.example.json` 为 `config/extensions.json` 后，可在启动命令中追加 `--extensions-config config/extensions.json`。空配置不会启动外部服务。只配置可信扩展；stdio MCP 会启动配置指定的本机程序，文本 Skill 本身不授予额外工具权限。
-
 ## 当前限制
 
-- Web 入口支持公开 GitHub 仓库，暂不提供本地路径导入或私有仓库导入。
-- 每个仓库最多 2,000 个源码文件、5,000 个可读文件，单文件最多 1 MiB；还受目录、总大小和任务预算约束。超大仓库可能无法加入。
-- 没有符号索引不代表没有实现；文本覆盖与结构覆盖会分别记录。
+- 支持公开 GitHub 仓库与本地 Git 仓库（CLI `prepare` 与 Web `--repo NAME=PATH[@REF]`），暂不支持私有 GitHub 仓库鉴权克隆。
+- 静态代码图谱基于 Tree-sitter 语法与静态导入/继承解析，不能替代完整运行时类型推断、动态反射或宏展开；覆盖与未绑定引用由工具显式报告。
 - 有效引用只能确认来源和位置，不能保证结论完全正确；运行行为还需要测试、日志或其他证据。
 
 ## 项目结构
@@ -217,23 +210,27 @@ GitHub 令牌和模型密钥应分别配置。令牌不会将产品的访问范�
 ```text
 .
 ├─ README.md
+├─ CHANGELOG.md
+├─ CONTRIBUTING.md
+├─ TOOL-CONTRACT.md
 ├─ .env.example
 ├─ config/
 │  ├─ deepseek-model.example.json
 │  ├─ embed-openai.example.json
-│  ├─ extensions.example.json
 │  └─ memp-global-seed.json
 ├─ examples/offline.json
 └─ python/
    ├─ pyproject.toml
-   └─ src/repoagent/
-      ├─ graph_v3/     # 固定提交、图谱工具、段落引用与 memory/（MemP）
-      ├─ web/          # 本地页面与接口
-      ├─ execution/    # Agent 执行、会话、上下文、证据与发布
-      ├─ repositories/ # GitHub 来源与缓存
-      ├─ snapshots/    # 文件处理与语言索引
-      ├─ tools/        # 仓库读取与外部工具
-      └─ models/       # 模型适配与 token 计量
+   ├─ src/repoagent/
+   │  ├─ graph_v3/     # 固定提交、SQLite 静态图谱、只读工具、自由 Markdown 协议与 memory/（MemP）
+   │  ├─ web/          # 本地 Web 服务、会话池与前端静态资源
+   │  ├─ application/  # 任务生命周期与中断恢复协调
+   │  ├─ execution/    # 契约、模型会话、检查点、用量账本与发布
+   │  ├─ repositories/ # GitHub 来源、文本解码与仓库存储
+   │  ├─ snapshots/    # 语言识别与符号提取
+   │  ├─ tools/        # 工具注册表与分派器
+   │  └─ models/       # 模型适配、KV 缓存上下文、Markup/JSON 容错与 token 计量
+   └─ tests/           # 66 项离线自动化单测
 ```
 
 ## 许可与第三方资源
