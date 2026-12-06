@@ -356,7 +356,7 @@ def _expand_class_seeds(inv, seed, question, keywords, scope):
 
 def _build_follow_up_hint(response):
     if response.get("windows"):
-        return "Windows above are registered as citable E# evidence — cite their E# IDs directly."
+        return "Windows above are registered as citable evidence — include their E# IDs in <section evidence=\"...\"> attributes, not in body prose."
     return None
 
 

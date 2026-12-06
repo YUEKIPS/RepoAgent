@@ -980,3 +980,71 @@ def test_find_definitions_include_source_registers_citable_evidence(prepared_gra
         preview = answers.preview(out["turn_id"], 0)
         assert "def submit" in preview["text"]
 
+
+def test_render_answer_markdown_strips_leaked_evidence_ids_outside_code_fences():
+    from repoagent.execution.contracts import AnswerParagraph
+    from repoagent.graph_v3.answer import render_answer_markdown
+
+    para = AnswerParagraph(
+        paragraph_id="P1",
+        markdown=(
+            "Default is `'photon'` (`geocoding.py:63`, `E16477`) and see (`E16477`, `E16478`).\n"
+            "```python\n"
+            "# Keep code blocks untouched: E16477\n"
+            "```"
+        ),
+        evidence_ids=["E16477", "E16478"],
+    )
+    citations = {
+        "E16477": {"path": "geocoding.py", "start_line": 60, "end_line": 70, "commit": "a" * 40},
+        "E16478": {"path": "geocoding.py", "start_line": 120, "end_line": 140, "commit": "a" * 40},
+    }
+    rendered = render_answer_markdown([para], citations, [], "https://github.com/org/repo")
+    body = rendered.split("## Sources")[0]
+    prose, fence = body.split("```python", 1)
+    assert "E16477" not in prose and "E16478" not in prose, prose
+    assert "E16477" in fence
+    assert "`geocoding.py:63`" in prose
+
+
+def test_answer_polish_pass_applies_refined_answer_and_falls_back_on_error(prepared_graph):
+    root, snapshot, _ = prepared_graph
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "polish-ok")) as session,
+    ):
+        model = ScriptedModel(
+            [
+                read("r1", "checkout.py", 1, 20),
+                answer("E1", "Rough draft mentioning `submit`."),
+                answer("E1", "Polished answer explaining `submit` cleanly."),
+            ]
+        )
+        out = GraphAnswers(session).ask(
+            "What does submit do?", model, Limits(answer_polish_enabled=True)
+        )
+        assert out["execution_status"] == "SUCCEEDED"
+        assert "Polished answer" in out["answer"]
+        assert len(model.requests) == 3
+        assert "Rough draft mentioning `submit`." in model.requests[2].repair_feedback["draft"]
+
+    # Fallback: if polish returns invalid citation, publish validated draft cleanly.
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "polish-fallback")) as session,
+    ):
+        model = ScriptedModel(
+            [
+                read("r1", "checkout.py", 1, 20),
+                answer("E2", "Validated initial draft."),
+                answer("E999", "Bad citation in polish."),
+            ]
+        )
+        out = GraphAnswers(session).ask(
+            "What does submit do?", model, Limits(answer_polish_enabled=True)
+        )
+        assert out["execution_status"] == "SUCCEEDED"
+        assert "Validated initial draft." in out["answer"]
+
+
+
