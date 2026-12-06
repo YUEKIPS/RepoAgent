@@ -781,3 +781,53 @@ def test_explore_and_graph_priority_ranking_and_paired_relations(tmp_path):
         available = {n["symbol_id"] for n in res["anchors"] + res["definitions"]}
         assert all(r["source"] in available and r["target"] in available for r in res["relations"])
         assert not ({r["path"] for r in res["related_files"]} & {w["path"] for w in res["windows"]})
+
+
+def test_find_text_regex_hint_on_empty_literal_match(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.index import build
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_rx_hint"
+    repo.mkdir()
+    (repo / "app.py").write_text(
+        "def run_alpha():\n"
+        "    tag = 'lit|match'\n"
+        "    return tag\n\n"
+        "def run_beta():\n"
+        "    return 2\n",
+        encoding="utf-8",
+    )
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with closing(Investigation(root, snap)) as inv:
+        # 1. Alternation or regex metacharacters with 0 literal hits emit a deterministic hint.
+        alt = inv.find_text("run_alpha|run_beta")
+        assert alt["items"] == [] and "regex=true" in alt.get("hint", "")
+
+        esc = inv.find_text(r"def\s+run_alpha")
+        assert esc["items"] == [] and "regex=true" in esc.get("hint", "")
+
+        # 2. Plain missing literals, spaced bitwise OR, or matched literals never emit hint.
+        plain = inv.find_text("does_not_exist_anywhere")
+        assert plain["items"] == [] and "hint" not in plain
+
+        spaced = inv.find_text("flag_a | flag_b")
+        assert spaced["items"] == [] and "hint" not in spaced
+
+        literal_hit = inv.find_text("lit|match")
+        assert len(literal_hit["items"]) == 1 and "hint" not in literal_hit
+
+        # 3. Explicit regex=True finds both functions with no hint.
+        rx = inv.find_text("run_alpha|run_beta", regex=True)
+        assert len(rx["items"]) == 2 and "hint" not in rx

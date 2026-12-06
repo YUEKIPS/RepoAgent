@@ -18,6 +18,19 @@ EDGE_TYPES = ("CALLS", "IMPORTS", "INHERITS", "CONTAINS")
 BEHAVIORAL_EDGES = frozenset({"CALLS", "INHERITS"})
 READ_ITEM_MAX_BYTES = 16 * 1024
 READ_BATCH_MAX_BYTES = 36 * 1024
+_REGEX_HINT_RE = re.compile(
+    r"(?<!\\)(?:\w\|\w|\.\*|\.\+|\\b|\\w|\\s|\\d|\([^)]*\|[^)]*\))"
+)
+
+
+def _looks_like_regex(text):
+    if not _REGEX_HINT_RE.search(text):
+        return False
+    try:
+        re.compile(text)
+    except re.error:
+        return False
+    return True
 
 
 def top_dir(path):
@@ -335,13 +348,18 @@ class Investigation:
                 output_mode,
             ),
         )
-        return dict(
+        result = dict(
             items=items,
             next_cursor=next_cursor,
             path=scope,
             output_mode=output_mode,
             coverage=coverage,
         )
+        if not regex and cursor is None and not items and _looks_like_regex(text):
+            result["hint"] = (
+                "No literal match; text looks like a regex pattern—retry with regex=true."
+            )
+        return result
 
     def find_definitions(self, name=None, path=None, line=None, limit=25, cursor=None):
         if (
