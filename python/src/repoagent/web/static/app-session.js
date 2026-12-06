@@ -45,8 +45,25 @@ function runningText(job) {
 function updateRunningCard(card,job) {
   const status=card.querySelector('.answer-label span:last-child');
   if(status)status.textContent=job.cancel_requested?'正在停止…':'分析中…';
-  const draft=liveDrafts.get(job.id),text=draft?.text ? '生成中 · 尚未完成引用校验\n\n'+draft.text : runningText(job);
-  const body=card.querySelector('.answer-body');if(body.textContent!==text)body.textContent=text;
+  const draft=liveDrafts.get(job.id);
+  const cleaned=draft?.text ? RepoStream.sanitizeDraft(draft.text) : '';
+  const body=card.querySelector('.answer-body');
+  if(cleaned) {
+    const key='draft:'+cleaned;
+    if(body.dataset.draftKey!==key) {
+      body.dataset.draftKey=key;
+      const notice=node('p','生成中 · 尚未完成引用校验','scope-note');
+      const rendered=globalThis.RepoMarkdown ? RepoMarkdown.render(cleaned) : node('pre',cleaned);
+      body.replaceChildren(notice,rendered);
+    }
+  } else {
+    const fallback=runningText(job);
+    const key='wait:'+fallback;
+    if(body.dataset.draftKey!==key) {
+      body.dataset.draftKey=key;
+      body.textContent=fallback;
+    }
+  }
   announce(job.cancel_requested?'正在停止任务':runningText(job));
 }
 function cardVersion(job) {
@@ -248,7 +265,6 @@ function renderJobs() {
       card.append(warning);
     }
     if(job.state==='running') {
-      const draft=liveDrafts.get(job.id);if(draft?.text) body.textContent='生成中 · 尚未完成引用校验\n\n'+draft.text;
       updateRunningCard(card,job);followStream(job.id);
     }
     if(job.state==='interrupted') {

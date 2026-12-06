@@ -509,15 +509,27 @@ def explore(
             material.append(
                 dict(line=line, text=data[:cut].decode(), truncated=cut < len(data))
             )
-        while material:
-            item = dict(path=path, reason=why, lines=material)
-            if add_item(
-                response, "windows", item, reserve=WINDOWS_TAIL_RESERVE_BYTES
-            ):
+        item = dict(path=path, reason=why, lines=material)
+        if add_item(response, "windows", item, reserve=WINDOWS_TAIL_RESERVE_BYTES):
+            used_files.add(path)
+            used_lines.update((path, line["line"]) for line in material)
+        elif len(material) > 1:
+            lo, hi, best = 1, len(material) - 1, None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                cand = dict(path=path, reason=why, lines=material[:mid])
+                response["windows"].append(cand)
+                ok = fits(response, reserve=WINDOWS_TAIL_RESERVE_BYTES)
+                response["windows"].pop()
+                if ok:
+                    best = cand
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            if best is not None:
+                response["windows"].append(best)
                 used_files.add(path)
-                used_lines.update((path, line["line"]) for line in material)
-                break
-            material = material[:-1]
+                used_lines.update((path, line["line"]) for line in best["lines"])
     related_reasons: dict[str, list[str]] = defaultdict(list)
     related_symbols: dict[str, list[str]] = defaultdict(list)
     for path, _, _, why in windows:

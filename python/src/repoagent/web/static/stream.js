@@ -1,6 +1,35 @@
 "use strict";
 // Stream text is a candidate only. Publication and citation links come from task results.
 globalThis.RepoStream = {
+  sanitizeDraft(text) {
+    const raw = String(text || '');
+    if (!raw) return '';
+    // Strip structured answer envelope tags outside fenced code blocks while streaming.
+    const TAG_RE = /<\/?(?:section|limitations|insufficient_evidence)(?:\s[^<>]*)?>/gi;
+    const PARTIAL_TAIL_RE = /<\/?(?:s(?:e(?:c(?:t(?:i(?:o(?:n)?)?)?)?)?)?|l(?:i(?:m(?:i(?:t(?:a(?:t(?:i(?:o(?:n(?:s)?)?)?)?)?)?)?)?)?)?|i(?:n(?:s(?:u(?:f(?:f(?:i(?:c(?:i(?:e(?:n(?:t(?:_(?:e(?:v(?:i(?:d(?:e(?:n(?:c(?:e)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?)(?:\s[^<>]*)?$/i;
+    const lines = raw.split('\n');
+    const out = [];
+    let fence = null;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const m = line.match(/^\s*(`{3,}|~{3,})/);
+      if (m) {
+        if (!fence) fence = m[1][0];
+        else if (m[1][0] === fence) fence = null;
+        out.push(line);
+        continue;
+      }
+      if (fence) {
+        out.push(line);
+        continue;
+      }
+      let cleaned = line.replace(TAG_RE, '');
+      if (i === lines.length - 1) cleaned = cleaned.replace(PARTIAL_TAIL_RE, '');
+      if (line.trim() !== '' && cleaned.trim() === '') continue;
+      out.push(cleaned);
+    }
+    return out.join('\n').replace(/\n{3,}/g, '\n\n').trimStart();
+  },
   create({token, isRunning, onDraft}) {
     const drafts = new Map(), subscriptions = new Map();
     function apply(identifier, event) {

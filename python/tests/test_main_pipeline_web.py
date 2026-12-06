@@ -230,3 +230,50 @@ def test_web_service_supports_legacy_snapshot_dir_and_http_server(tmp_path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_web_stream_sanitize_draft_strips_section_tags_and_preserves_code_fences():
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    stream_js = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "repoagent"
+        / "web"
+        / "static"
+        / "stream.js"
+    )
+    script = f"""
+const fs = require('fs');
+eval(fs.readFileSync({json.dumps(str(stream_js))}, 'utf8'));
+const s = globalThis.RepoStream.sanitizeDraft;
+const assert = require('assert');
+
+// 1. Strips complete section/limitations envelope tags while keeping Markdown body.
+const full = '<section id="P1" evidence="E1">\\n## Summary\\nUses `Sanic.run()`.\\n</section>\\n<limitations>\\nNone.\\n</limitations>';
+const out1 = s(full);
+assert(!out1.includes('<section'), out1);
+assert(!out1.includes('</section>'), out1);
+assert(!out1.includes('<limitations>'), out1);
+assert(out1.includes('## Summary') && out1.includes('Uses `Sanic.run()`.') && out1.includes('None.'), out1);
+
+// 2. Preserves XML tags inside fenced code blocks verbatim.
+const fenced = '<section id="P1" evidence="E1">\\nExample:\\n```xml\\n<section id="demo">keep</section>\\n```\\n</section>';
+const out2 = s(fenced);
+assert(out2.includes('<section id="demo">keep</section>'), out2);
+assert(!out2.startsWith('<section id="P1"'), out2);
+
+// 3. Hides half-streamed trailing envelope tags without eating normal prose.
+assert.strictEqual(s('<section id="P1" ev'), '');
+assert.strictEqual(s('<section id="P1" evidence="E1">Hello</sec'), 'Hello');
+assert.strictEqual(s('<section id="P1" evidence="E1">Compare a < b'), 'Compare a < b');
+console.log('JS_SANITIZE_OK');
+"""
+    proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+    assert "JS_SANITIZE_OK" in proc.stdout
+
