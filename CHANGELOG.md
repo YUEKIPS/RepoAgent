@@ -1,3 +1,14 @@
+# v1.2.1（2026-12-06）
+
+图谱探索增强、查询性能提速与 Web 流式渲染优化维护版（离线 `70 passed`，跨 3 个未见仓库 15 题零样本泛化验收 `45.00`）：
+
+- **图谱解析与类→方法桥接（`INDEX_RULES = graph-facts-6/structure-2/fts-1`）**：
+  - `syntax.py` / `bindings.py` 新增 JS/TS barrel re-export 解析，支持命名别名（`export { A as B } from`）、通配符（`export * from`）及本地 `import + export` 穿透（最大深度 3、防环）；
+  - `explore.py` 新增 `_expand_class_seeds()` 类种子→子方法桥接（最多 4 类 × 3 方法，总种子上限 16），并在 `_interleave_relations()` 中对自环边降权、Pass 1 按 `(kind, source, target)` 去重，消除类锚点下的 `CALLS` 关系饿死。
+- **`find_text` 正则忘传确定性自纠**：当字面量搜索 `regex=False` 返回 0 命中且查询文本包含典型正则语法时，返回 `"hint"` 提示改用 `regex=true`。
+- **查询性能提速（1.77×，字节级等价）**：`Investigation.nodes()` 改为 500-chunk `WHERE id IN (...)` 批量保序查询；`explore.py` 窗口超预算裁切由线性逐行裁剪改为二分搜索。
+- **Web UI 流式 `<section>` 外壳净化**：`web/static/stream.js` 新增围栏代码块感知的 `RepoStream.sanitizeDraft()`，配合 `app-session.js` 在流式生成期间剥离完整与半截 `<section>`/`<limitations>`/`<insufficient_evidence>` 外壳标签并以 Markdown 增量渲染。
+
 # v1.2.0（2026-12-06）
 
 首个统一 `graph_v3` + 可选程序性记忆（MemP）稳定正式版（基于 `v1.2.0-rc.1` 演进并完成跨仓双基准与盲测验收）：
