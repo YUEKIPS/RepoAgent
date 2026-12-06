@@ -16,6 +16,7 @@ MAX_LINES = 220
 FOCUSED_MAX_LINES = 140
 MAX_FILES = 6
 FOCUSED_MAX_FILES = 4
+MAX_SAME_BASENAME_FILES = 2
 MAX_RELATED_FILES = 16
 FOCUSED_MAX_RELATED_FILES = 8
 WINDOW_EXACT_SPAN = 36
@@ -25,7 +26,7 @@ WINDOW_MAX_STEP_LINES = 38
 FOCUSED_WINDOW_MAX_STEP_LINES = 80
 WINDOWS_TAIL_RESERVE_BYTES = 4096
 FOCUSED_TAIL_RESERVE_BYTES = 3072
-OMITTED_RESERVE_BYTES = 768
+OMITTED_RESERVE_BYTES = 512
 CORE_RRF_BOOST = 1.15
 ANCHOR_QUESTION_MAX_FREQ = 12
 ANCHOR_PER_NAME_PASS1 = 2
@@ -354,36 +355,6 @@ def _expand_class_seeds(inv, seed, question, keywords, scope):
 
 
 def _build_follow_up_hint(response):
-    rel_names = []
-    for rf in response.get("related_files") or []:
-        p = rf.get("path", "")
-        if p:
-            name = p.rsplit("/", 1)[-1]
-            if name not in rel_names:
-                rel_names.append(name)
-        if len(rel_names) >= 3:
-            break
-    om_names = []
-    for entries in (response.get("omitted_symbols") or {}).values():
-        for ent in entries:
-            sym = ent.split(":", 1)[0]
-            if sym and sym not in om_names:
-                om_names.append(sym)
-            if len(om_names) >= 3:
-                break
-        if len(om_names) >= 3:
-            break
-    parts = []
-    if rel_names:
-        parts.append("related_files: " + ", ".join(rel_names))
-    if om_names:
-        parts.append("omitted: " + ", ".join(om_names))
-    if parts:
-        return (
-            "Windows above are registered as citable E# evidence — cite them directly. "
-            f"Unshown ({'; '.join(parts)}): call explore_behavior again with a sub-topic/keywords "
-            "for compact 16KB drill-down, or find_definitions(name=..., include_source=true)."
-        )
     if response.get("windows"):
         return "Windows above are registered as citable E# evidence — cite their E# IDs directly."
     return None
@@ -557,14 +528,26 @@ def explore(
             ),
             max_bytes=max_bytes,
         )
+    explicit_paths = {
+        row["path"] for row in exact if row["symbol_id"] in explicit_set
+    }
     used_lines, used_files = set(), set()
+    basename_counts: dict[str, int] = defaultdict(int)
     for path, start, end, why in windows:
         if len(used_lines) >= max_lines:
             response["truncated"] = True
             break
-        if path not in used_files and len(used_files) >= max_files:
-            response["truncated"] = True
-            continue
+        if path not in used_files:
+            if len(used_files) >= max_files:
+                response["truncated"] = True
+                continue
+            base = path.rsplit("/", 1)[-1].lower()
+            if (
+                path not in explicit_paths
+                and basename_counts[base] >= MAX_SAME_BASENAME_FILES
+            ):
+                response["truncated"] = True
+                continue
         row = inv.file_record(path)
         if row is None or row["state"] != "readable":
             continue
@@ -588,7 +571,9 @@ def explore(
         if add_item(
             response, "windows", item, reserve=tail_reserve, max_bytes=max_bytes
         ):
-            used_files.add(path)
+            if path not in used_files:
+                used_files.add(path)
+                basename_counts[path.rsplit("/", 1)[-1].lower()] += 1
             used_lines.update((path, line["line"]) for line in material)
         elif len(material) > 1:
             lo, hi, best = 1, len(material) - 1, None
@@ -605,7 +590,9 @@ def explore(
                     hi = mid - 1
             if best is not None:
                 response["windows"].append(best)
-                used_files.add(path)
+                if path not in used_files:
+                    used_files.add(path)
+                    basename_counts[path.rsplit("/", 1)[-1].lower()] += 1
                 used_lines.update((path, line["line"]) for line in best["lines"])
     related_reasons: dict[str, list[str]] = defaultdict(list)
     related_symbols: dict[str, list[str]] = defaultdict(list)

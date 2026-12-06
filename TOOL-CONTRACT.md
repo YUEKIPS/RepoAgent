@@ -20,8 +20,8 @@
    - 批量读取固定版本的源码原文（单次最多 8 段，批量总字节上限 `36 KiB`，单段上限 `16 KiB`），返回可引用的 `evidence_ids`、截断时的 `next_cursor`，以及同文件内处于已读区间间隙或邻近区域的未读方法具名缺口提示 `omitted_symbols`。
 6. **`explore_behavior(question, keywords?, symbol_ids?, path?)`**
    - 开放式机制/原理/跨文件问题的综合检索入口（唯一必填 `question`，`symbol_ids` 可选）；单次调用完成词法 FTS5 / 可选 LocalE5 向量检索（核心根温和加权）+ 防泛词刷屏的精确锚点 + 类种子→子方法桥接 + 多起点轮询 2 跳 `out` / 1 跳 `in` 图扩展；
-   - 宽泛模式（无 `symbol_ids` / `path`）在 `28 KiB` 响应预算内产出最多 `6 文件 / 220 行` 带 `evidence_ids` 的源码片段 `windows`、关联文件清单 `related_files`、窗口文件内的未读方法具名缺口提示 `omitted_symbols`，以及边驱动原子成对写入的双向 `relations` 和端点 `definitions`；
-   - 紧凑聚焦模式（`mode="focused"`，传入明确 `symbol_ids` / 子目录 `path`，或**同会话第二次及以上调用 `explore_behavior`** 时自动切换）将响应压缩至 `16 KiB / 4 文件 / 140 行`，目标精确符号窗口加深至 `80` 行，并自动跳过同会话已向模型展示过的源码行（100% 预算用于新代码）；响应末尾在预算内附带紧凑 `follow_up_hint` 提示未展示子系统与窗口 `E#` 可直接引用。
+   - 宽泛模式（无 `symbol_ids` / `path`）在 `28 KiB` 响应预算内产出最多 `6 文件 / 220 行` 带 `evidence_ids` 的源码片段 `windows`（同名 basename 最多占 `2` 槽防泛词刷屏）、关联文件清单 `related_files`、窗口文件内的未读方法具名缺口提示 `omitted_symbols`，以及边驱动原子成对写入的双向 `relations` 和端点 `definitions`；
+   - 紧凑聚焦模式（`mode="focused"`，传入明确 `symbol_ids` / 子目录 `path`，或同会话第二次及以上调用 `explore_behavior` 时自动切换）将响应压缩至 `16 KiB / 4 文件 / 140 行`，目标精确符号窗口加深至 `80` 行，并自动跳过同会话已向模型展示过的源码行；响应末尾附带极简 `follow_up_hint` 提醒窗口已注册 `E#` 可直接引用。
 
 ## 段落引用与证据协议（`graph-answer-v3`）
 

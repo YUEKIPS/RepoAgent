@@ -54,8 +54,8 @@ INSTRUCTION = (
     "- Distinguish explicit wiring from framework conventions (theme/plugin/loader defaults); say 'not explicitly configured here' instead of unused.\n"
     "## Strategy\n"
     "- Call independent tools in parallel.\n"
-    "- Open with explore_behavior (skip list_files); re-call per unread subsystem/related_file (auto-focused 16KB). Named symbol -> find_definitions(name=..., include_source=true) or query_relations (out=callees/base classes, in=callers/subclasses).\n"
-    "- Before answering, check all asked components, related_files, omitted_symbols, and key callers/subclasses; drill into unread subsystems while budget remains.\n"
+    "- Open with explore_behavior (skip list_files for flows); reuse with path/symbol_ids for compact drill-down. Named symbol -> find_definitions(name=..., include_source=true) or query_relations (out=callees/base classes, in=callers/subclasses).\n"
+    "- Check omitted_symbols in explore_behavior/read_lines/find_definitions to avoid skipping methods between ranges.\n"
     "- For architecture/rationale/build/docs, after core defs/defaults/branches, check key callers/configs or 1-2 tests (skip changelogs unless asked).\n"
     "## Output\n"
     "- P1 directly answers how the repo achieves what is asked; P2+ use `##` headings, bullets, inline `path/file.py:line` refs (snippets/tables when helpful); end with a brief `## Summary` `<section>`.\n"
@@ -88,7 +88,7 @@ MODEL_TOOL_DESCRIPTIONS = {
     },
     "explore_behavior": {
         "functionality": "Hybrid search -> defs, 2-hop out/1-hop in relations, cited snippets, related_files, omitted_symbols (16KB focused on follow-up/path/symbol_ids).",
-        "use_when": "Open here for flows (no symbol_id needed first); re-call per unread subsystem/related_file for compact drill-down.",
+        "use_when": "Open here for flows (no symbol_id needed first); reuse with path/symbol_ids for compact drill-down; check omitted_symbols.",
     },
 }
 

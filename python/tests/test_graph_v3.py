@@ -1093,3 +1093,44 @@ def test_find_definitions_include_source_and_omitted_gap_markers(tmp_path):
         assert not (first_lines & followup_lines), "follow-up explore should skip already-shown lines"
 
 
+def test_explore_behavior_caps_same_basename_window_slots(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.index import build
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_same_basename"
+    for sub in ("a", "b", "c", "d"):
+        p = repo / "pkg" / sub
+        p.mkdir(parents=True)
+        (p / "base_registry.py").write_text(
+            f"class BaseRegistry_{sub}:\n    def register(self, item):\n        return ('{sub}', item)\n",
+            encoding="utf-8",
+        )
+    (repo / "pkg" / "parser.py").write_text(
+        "def parse_registry_config(raw):\n    return {'parsed': raw}\n",
+        encoding="utf-8",
+    )
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with closing(Investigation(root, snap)) as inv:
+        res = inv.explore_behavior(
+            "How do BaseRegistry and parser handle registry config?",
+            keywords=["BaseRegistry", "register", "parser"],
+        )
+        win_files = {w["path"] for w in res["windows"]}
+        same_base = [p for p in win_files if p.endswith("/base_registry.py")]
+        assert len(same_base) <= 2, f"Expected <=2 base_registry.py slots, got {same_base}"
+        assert "pkg/parser.py" in win_files, f"Expected pkg/parser.py in {win_files}"
+
+
+
