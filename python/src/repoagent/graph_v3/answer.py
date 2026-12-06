@@ -87,7 +87,7 @@ MODEL_TOOL_DESCRIPTIONS = {
     },
     "explore_behavior": {
         "functionality": "Hybrid search (lexical/vector+anchors+2-hop out/1-hop in) -> defs, relations, snippets, related_files.",
-        "use_when": "First choice for unknown flows (no symbol_id needed first); check related_files for tests/peripheral files.",
+        "use_when": "First choice for unknown flows (no symbol_id needed first); inspect relations & related_files to jump to read_lines.",
     },
 }
 

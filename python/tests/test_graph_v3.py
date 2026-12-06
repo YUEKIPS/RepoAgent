@@ -645,3 +645,139 @@ def test_batch2_bindings_mixin_inheritance_cls_and_init_reexport(tmp_path):
             n["name"] == "default_prefix" and n["path"] == "pkg/sub/mixin.py"
             for n in create_calls["definitions"]
         )
+
+
+def test_explore_and_graph_priority_ranking_and_paired_relations(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.explore import MAX_BYTES
+    from repoagent.graph_v3.index import build, json_text
+    from repoagent.graph_v3.session import InvestigationSession
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_prio"
+    (repo / "src" / "mycore").mkdir(parents=True)
+    (repo / "examples").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+
+    # Core module with Engine, SignalRouter, and 20 outgoing helper calls to generate many definitions.
+    (repo / "src" / "mycore" / "__init__.py").write_text("", encoding="utf-8")
+    helpers = "\n".join(
+        f"def helper_{i}(x):\n"
+        f"    padding_{i} = 'core_helper_body_' + str(x)\n"
+        f"    return padding_{i}\n"
+        for i in range(20)
+    )
+    helper_calls = "\n".join(f"        helper_{i}(value)" for i in range(20))
+    (repo / "src" / "mycore" / "helpers.py").write_text(helpers, encoding="utf-8")
+    (repo / "src" / "mycore" / "engine.py").write_text(
+        "from mycore.helpers import "
+        + ", ".join(f"helper_{i}" for i in range(20))
+        + "\n\n"
+        "class Engine:\n"
+        "    def dispatch(self, value):\n"
+        f"{helper_calls}\n"
+        "        return value\n\n"
+        "class SignalRouter:\n"
+        "    def register(self, name):\n"
+        "        return name\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "mycore" / "runner.py").write_text(
+        "from mycore.engine import Engine, SignalRouter\n\n"
+        "class WorkerEngine(Engine):\n"
+        "    def boot(self):\n"
+        "        return self.dispatch(1)\n\n"
+        "class CustomRouter(SignalRouter):\n"
+        "    pass\n\n"
+        "def wire_signals():\n"
+        "    router = SignalRouter()\n"
+        "    return router.register('boot')\n",
+        encoding="utf-8",
+    )
+
+    # Many examples/ files (alphabetically before src/) importing/calling Engine and defining generic version().
+    for i in range(15):
+        (repo / "examples" / f"demo_{i:02d}.py").write_text(
+            "from mycore.engine import Engine\n\n"
+            f"class EngineDemo{i}:\n"
+            "    def version(self):\n"
+            f"        return Engine().dispatch({i})\n"
+            + ("class Engine:\n    pass\n" if i == 0 else ""),
+            encoding="utf-8",
+        )
+
+    # tests/ with internal helper imports (must NOT spoof core_roots) + external import of src.
+    (repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "tests" / "helpers.py").write_text(
+        "def make_case(x):\n    return x\n", encoding="utf-8"
+    )
+    for i in range(4):
+        (repo / "tests" / f"test_case_{i}.py").write_text(
+            "from mycore.engine import Engine\n"
+            "from tests.helpers import make_case\n\n"
+            f"def test_engine_{i}():\n"
+            f"    return Engine().dispatch(make_case({i}))\n",
+            encoding="utf-8",
+        )
+
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with (
+        closing(Investigation(root, snap)) as inv,
+        closing(InvestigationSession(root, inv, "prio-test")) as session,
+    ):
+        # 1. Cross-root coreness identifies 'src' only (immune to tests/ internal edges and examples/).
+        assert inv.core_roots() == frozenset({"src"})
+
+        # 2. find_definitions(name='Engine') ranks src/mycore/engine.py ahead of examples/demo_00.py.
+        defs = inv.find_definitions(name="Engine")["items"]
+        assert defs[0]["path"] == "src/mycore/engine.py"
+
+        # 3. query_relations(in) puts same-subtree src/mycore/runner.py behavioral edge before examples/ imports.
+        engine_id = defs[0]["symbol_id"]
+        in_res = inv.query_relations(engine_id, direction="in", kinds=["CALLS", "IMPORTS", "INHERITS"])
+        assert in_res["relations"]
+        assert in_res["relations"][0]["path"] == "src/mycore/runner.py"
+        assert in_res["relations"][0]["kind"] in {"CALLS", "INHERITS"}
+
+        # 4. Multi-origin walk round-robin prevents hub Engine from starving SignalRouter under small edge_limit.
+        router_id = inv.find_definitions(name="SignalRouter", path="src/mycore/engine.py")["items"][0]["symbol_id"]
+        in_edges, _, _, _, _ = inv.walk(
+            [engine_id, router_id],
+            ("CALLS", "INHERITS"),
+            "in",
+            1,
+            node_limit=32,
+            edge_limit=6,
+        )
+        assert any(e["target"] == router_id for e in in_edges)
+        assert any(e["target"] == engine_id for e in in_edges)
+
+        # 5. explore_behavior suppresses generic 'version' flood, keeps SignalRouter in anchors,
+        # never starves relations (including in-edges), and guarantees relation endpoint closure.
+        exp = session.call(
+            "explore_behavior",
+            {"question": "How does Engine version dispatch work with SignalRouter?"},
+        )
+        assert exp["ok"], exp
+        res = exp["result"]
+        assert len(json_text(res).encode()) <= MAX_BYTES
+        anchor_names = [a["name"] for a in res["anchors"]]
+        assert "SignalRouter" in anchor_names
+        assert "Engine" in anchor_names
+        assert anchor_names.count("version") == 0
+        assert len(res["relations"]) >= 2
+        assert any(r["kind"] == "INHERITS" and r["path"] == "src/mycore/runner.py" for r in res["relations"])
+        available = {n["symbol_id"] for n in res["anchors"] + res["definitions"]}
+        assert all(r["source"] in available and r["target"] in available for r in res["relations"])
+        assert not ({r["path"] for r in res["related_files"]} & {w["path"] for w in res["windows"]})

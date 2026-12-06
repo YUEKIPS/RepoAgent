@@ -15,8 +15,24 @@ from .syntax import line_map, utf8_boundary
 from .vector import VectorSearch
 
 EDGE_TYPES = ("CALLS", "IMPORTS", "INHERITS", "CONTAINS")
+BEHAVIORAL_EDGES = frozenset({"CALLS", "INHERITS"})
 READ_ITEM_MAX_BYTES = 16 * 1024
 READ_BATCH_MAX_BYTES = 36 * 1024
+
+
+def top_dir(path):
+    return path.split("/", 1)[0] if "/" in path else ""
+
+
+def common_prefix_depth(left, right):
+    left_dirs = left.split("/")[:-1]
+    right_dirs = right.split("/")[:-1]
+    depth = 0
+    for a, b in zip(left_dirs, right_dirs):
+        if a != b:
+            break
+        depth += 1
+    return depth
 
 
 def path_value(path):
@@ -96,6 +112,28 @@ class Investigation:
         self.vector = (
             VectorSearch(root, self.index, embedder, enriched) if embedder else None
         )
+        self._core_roots = None
+
+    def core_roots(self):
+        if self._core_roots is not None:
+            return self._core_roots
+        if self.graph is None:
+            self._core_roots = frozenset()
+            return self._core_roots
+        roots = set()
+        for src_path, dst_path in self.graph.execute(
+            """SELECT DISTINCT edge.path, node.path FROM edge
+            JOIN node ON node.id=edge.dst WHERE edge.kind!='CONTAINS'"""
+        ):
+            dst_root = top_dir(dst_path)
+            if dst_root and top_dir(src_path) != dst_root:
+                roots.add(dst_root)
+        self._core_roots = frozenset(roots)
+        return self._core_roots
+
+    def is_core_path(self, path):
+        roots = self.core_roots()
+        return bool(roots) and top_dir(path) in roots
 
     def close(self):
         self.src.close()
@@ -343,12 +381,25 @@ class Investigation:
             )
         if name:
             predicate, parameters = scope_sql("path", scope)
-            rows = self.graph.execute(
-                f"""SELECT * FROM node WHERE kind!='file' AND {predicate}
-                AND (qualified=? OR name=? OR substr(qualified,-?)=?)
-                ORDER BY (qualified=?) DESC,path,line,col,id""",
-                (*parameters, name, name, len(name) + 1, "." + name, name),
+            rows = list(
+                self.graph.execute(
+                    f"""SELECT * FROM node WHERE kind!='file' AND {predicate}
+                    AND (qualified=? OR name=? OR substr(qualified,-?)=?)
+                    ORDER BY (qualified=?) DESC,path,line,col,id""",
+                    (*parameters, name, name, len(name) + 1, "." + name, name),
+                )
             )
+            if self.core_roots():
+                rows.sort(
+                    key=lambda row: (
+                        row["qualified"] != name,
+                        not self.is_core_path(row["path"]),
+                        row["path"],
+                        row["line"],
+                        row["col"],
+                        row["id"],
+                    )
+                )
         else:
             rows = self.graph.execute(
                 "SELECT * FROM node WHERE path=? AND kind!='file' ORDER BY line,col,id",
@@ -372,14 +423,61 @@ class Investigation:
         )
 
     def edge_rows(self, actor, direction, kinds, limit):
+        actor_row = self.graph.execute(
+            "SELECT path FROM node WHERE id=?", (actor,)
+        ).fetchone()
+        actor_path = actor_row["path"] if actor_row else ""
         key = "src" if direction == "out" else "dst"
         placeholders = ",".join("?" for _ in kinds)
-        return self.graph.execute(
-            f"""SELECT edge.*,ref.via FROM edge LEFT JOIN ref ON ref.id=edge.ref
-            WHERE edge.{key}=? AND edge.kind IN ({placeholders}) ORDER BY edge.kind,edge.path,edge.line,edge.col,edge.id
-            LIMIT ?""",
-            (actor, *kinds, limit),
+        prefetch = max(limit * 16, 1024)
+        rows = list(
+            self.graph.execute(
+                f"""SELECT edge.*,ref.via,dst_node.path AS dst_path FROM edge
+                LEFT JOIN ref ON ref.id=edge.ref
+                LEFT JOIN node AS dst_node ON dst_node.id=edge.dst
+                WHERE edge.{key}=? AND edge.kind IN ({placeholders})
+                ORDER BY edge.kind,edge.path,edge.line,edge.col,edge.id
+                LIMIT ?""",
+                (actor, *kinds, prefetch),
+            )
         )
+
+        def rank_key(row):
+            other_path = (
+                (row["dst_path"] or row["path"])
+                if direction == "out"
+                else row["path"]
+            )
+            prox = common_prefix_depth(other_path, actor_path) if actor_path else 0
+            same_tree = prox > 0
+            core = self.is_core_path(other_path)
+            behavioral = row["kind"] in BEHAVIORAL_EDGES
+            if direction == "in":
+                return (
+                    not same_tree,
+                    not core,
+                    not behavioral,
+                    -prox,
+                    row["kind"],
+                    row["path"],
+                    row["line"],
+                    row["col"],
+                    row["id"],
+                )
+            return (
+                not behavioral,
+                not core,
+                not same_tree,
+                -prox,
+                row["kind"],
+                row["path"],
+                row["line"],
+                row["col"],
+                row["id"],
+            )
+
+        rows.sort(key=rank_key)
+        return rows[:limit]
 
     def walk(
         self,
@@ -392,11 +490,42 @@ class Investigation:
         node_limit=64,
         edge_limit=128,
     ):
-        discovered = {symbol: None for symbol in origins}
-        queue = deque((symbol, 0) for symbol in origins)
+        unique_origins = list(dict.fromkeys(origins))
+        discovered = {symbol: None for symbol in unique_origins}
         edges = {}
         truncated = False
         seen = set()
+        if len(unique_origins) > 1 and target is None and depth >= 1:
+            queue = deque()
+            active = deque()
+            for origin in unique_origins:
+                seen.add(origin)
+                active.append(
+                    (
+                        origin,
+                        iter(self.edge_rows(origin, direction, kinds, edge_limit + 1)),
+                    )
+                )
+            while active:
+                actor, it = active.popleft()
+                row = next(it, None)
+                if row is None:
+                    continue
+                if len(edges) >= edge_limit and row["id"] not in edges:
+                    truncated = True
+                    break
+                other = row["dst" if direction == "out" else "src"]
+                if other not in discovered and len(discovered) >= node_limit:
+                    truncated = True
+                    active.append((actor, it))
+                    continue
+                edges.setdefault(row["id"], relation_item(row, 1))
+                if other not in discovered:
+                    discovered[other] = (actor, row["id"])
+                    queue.append((other, 1))
+                active.append((actor, it))
+        else:
+            queue = deque((symbol, 0) for symbol in unique_origins)
         while queue and (target is None or target not in discovered):
             actor, level = queue.popleft()
             if level >= depth:
