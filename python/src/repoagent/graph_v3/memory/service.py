@@ -124,10 +124,27 @@ def _collect_read_spans(tool_name: str, result: dict, *, limit: int = 32) -> lis
         for item in result.get("items") or []:
             if isinstance(item, dict):
                 add(item.get("path"), item.get("start_line"), item.get("end_line"))
+    elif tool_name == "find_definitions":
+        for item in result.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            src = item.get("source")
+            if isinstance(src, dict) and src.get("status") == "matched":
+                add(item.get("path"), src.get("start_line"), src.get("end_line"))
     elif tool_name == "explore_behavior":
         for win in result.get("windows") or []:
-            if isinstance(win, dict):
+            if not isinstance(win, dict):
+                continue
+            if win.get("start_line") is not None and win.get("end_line") is not None:
                 add(win.get("path"), win.get("start_line"), win.get("end_line"))
+            else:
+                line_nums = [
+                    int(row["line"])
+                    for row in (win.get("lines") or [])
+                    if isinstance(row, dict) and row.get("line") is not None
+                ]
+                if line_nums:
+                    add(win.get("path"), min(line_nums), max(line_nums))
     return spans
 
 
@@ -544,7 +561,7 @@ def _load_cited_snippets(con, session_id: str, citations: list[dict]) -> list[di
 
 
 def _match_citations_to_step(tool_name: str, args: dict, inner: dict, citations: list[dict]) -> list[str]:
-    if not citations or tool_name not in {"read_lines", "explore_behavior"}:
+    if not citations or tool_name not in {"read_lines", "explore_behavior", "find_definitions"}:
         return []
     ranges: list[tuple[str, int, int]] = []
     if tool_name == "read_lines":
@@ -564,6 +581,19 @@ def _match_citations_to_step(tool_name: str, args: dict, inner: dict, citations:
                         str(item["path"]),
                         int(item.get("start_line") or 1),
                         int(item.get("end_line") or 10**9),
+                    )
+                )
+    elif tool_name == "find_definitions":
+        for item in inner.get("items") or []:
+            if not isinstance(item, dict) or not item.get("path"):
+                continue
+            src = item.get("source")
+            if isinstance(src, dict) and src.get("status") == "matched":
+                ranges.append(
+                    (
+                        str(item["path"]),
+                        int(src.get("start_line") or 1),
+                        int(src.get("end_line") or 10**9),
                     )
                 )
     elif tool_name == "explore_behavior":

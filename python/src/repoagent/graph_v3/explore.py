@@ -18,6 +18,7 @@ WINDOW_EXACT_SPAN = 36
 WINDOW_RETRIEVED_SPAN = 38
 WINDOW_MAX_STEP_LINES = 38
 WINDOWS_TAIL_RESERVE_BYTES = 4096
+OMITTED_RESERVE_BYTES = 512
 CORE_RRF_BOOST = 1.15
 ANCHOR_QUESTION_MAX_FREQ = 12
 ANCHOR_PER_NAME_PASS1 = 2
@@ -552,6 +553,18 @@ def explore(
             entry["symbols"] = related_symbols[rel_path][:4]
         if not add_item(response, "related_files", entry):
             break
+    shown_by_path: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for win in response["windows"]:
+        lnums = [row["line"] for row in win["lines"]]
+        if lnums:
+            shown_by_path[win["path"]].append((min(lnums), max(lnums)))
+    omitted_map = {}
+    for wpath, intervals in shown_by_path.items():
+        omitted = inv.omitted_symbols_for_file(
+            wpath, intervals, limit=4, max_distance=160
+        )
+        if omitted:
+            omitted_map[wpath] = omitted
     available = {row["symbol_id"] for row in response["anchors"]}
     for edge in relations:
         if (
@@ -567,13 +580,28 @@ def explore(
         ]
         response["definitions"].extend(missing_defs)
         response["relations"].append(edge)
-        if fits(response):
+        rel_reserve = (
+            OMITTED_RESERVE_BYTES
+            if omitted_map and len(response["relations"]) > 4
+            else 0
+        )
+        if fits(response, reserve=rel_reserve):
             available.update(node["symbol_id"] for node in missing_defs)
         else:
             response["relations"].pop()
             if missing_defs:
                 del response["definitions"][-len(missing_defs) :]
             response["truncated"] = True
+    # Named gap markers for unread nearby/in-gap symbols in shown window files.
+    if omitted_map:
+        response["omitted_symbols"] = {}
+        for wpath, omitted in omitted_map.items():
+            response["omitted_symbols"][wpath] = omitted
+            if not fits(response):
+                del response["omitted_symbols"][wpath]
+                break
+        if not response["omitted_symbols"]:
+            del response["omitted_symbols"]
     remaining_nodes = sorted(
         (node for sid, node in nodes.items() if sid not in available),
         key=lambda node: (

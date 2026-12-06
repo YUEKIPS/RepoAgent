@@ -18,6 +18,20 @@ EDGE_TYPES = ("CALLS", "IMPORTS", "INHERITS", "CONTAINS")
 BEHAVIORAL_EDGES = frozenset({"CALLS", "INHERITS"})
 READ_ITEM_MAX_BYTES = 16 * 1024
 READ_BATCH_MAX_BYTES = 36 * 1024
+DEF_SOURCE_MAX_ITEMS = 3
+DEF_SOURCE_ITEM_MAX_BYTES = 12 * 1024
+DEF_SOURCE_TOTAL_MAX_BYTES = 24 * 1024
+GAP_SYMBOL_KINDS = (
+    "function",
+    "method",
+    "async_function",
+    "async_method",
+    "constructor",
+    "class",
+)
+GAP_CALLABLE_KINDS = frozenset(
+    {"function", "method", "async_function", "async_method", "constructor"}
+)
 _REGEX_HINT_RE = re.compile(
     r"(?<!\\)(?:\w\|\w|\.\*|\.\+|\\b|\\w|\\s|\\d|\([^)]*\|[^)]*\))"
 )
@@ -364,7 +378,186 @@ class Investigation:
             )
         return result
 
-    def find_definitions(self, name=None, path=None, line=None, limit=25, cursor=None):
+    def _merge_line_intervals(self, intervals):
+        valid = sorted((min(s, e), max(s, e)) for s, e in intervals if s > 0 and e > 0)
+        if not valid:
+            return []
+        merged = [valid[0]]
+        for start, end in valid[1:]:
+            prev_s, prev_e = merged[-1]
+            if start <= prev_e + 1:
+                merged[-1] = (prev_s, max(prev_e, end))
+            else:
+                merged.append((start, end))
+        return merged
+
+    def omitted_symbols_for_file(
+        self, path, covered_intervals, *, limit=5, max_distance=120, within_range=None
+    ):
+        """Return compact 'Symbol:start-end' gap markers for unread nearby/in-gap symbols."""
+        if self.graph is None:
+            return []
+        merged = self._merge_line_intervals(covered_intervals)
+        if not merged:
+            return []
+        placeholders = ",".join("?" for _ in GAP_SYMBOL_KINDS)
+        rows = list(
+            self.graph.execute(
+                f"""SELECT name,qualified,kind,line,end_line FROM node
+                WHERE path=? AND kind IN ({placeholders})
+                  AND line IS NOT NULL AND end_line IS NOT NULL
+                ORDER BY line,col,id""",
+                (path, *GAP_SYMBOL_KINDS),
+            )
+        )
+        if not rows:
+            return []
+        span_lo, span_hi = merged[0][0], merged[-1][1]
+        candidates = []
+        for row in rows:
+            sl, el = int(row["line"]), int(row["end_line"])
+            kind = row["kind"]
+            if within_range is not None:
+                wlo, whi = within_range
+                if kind not in GAP_CALLABLE_KINDS or sl < wlo or sl > whi:
+                    continue
+            if any(sl <= ce and cs <= el for cs, ce in merged):
+                continue
+            if within_range is None:
+                in_gap = span_lo < sl and el < span_hi
+                min_dist = min(
+                    (cs - el if el < cs else sl - ce) for cs, ce in merged
+                )
+                if not in_gap and min_dist > max_distance:
+                    continue
+            else:
+                in_gap = True
+                min_dist = sl - within_range[0]
+            name = row["name"]
+            qualified = row["qualified"] or name
+            if kind in {"method", "async_method", "constructor"} and "." in qualified:
+                parts = qualified.rsplit(".", 2)
+                label = ".".join(parts[-2:])
+            else:
+                label = name
+            is_priv = name.startswith("_") and not name.startswith("__")
+            candidates.append(
+                (not in_gap, min_dist, kind == "class", is_priv, sl, f"{label}:{sl}-{el}")
+            )
+        candidates.sort()
+        seen = []
+        for item in candidates:
+            marker = item[-1]
+            if marker not in seen:
+                seen.append(marker)
+            if len(seen) >= limit:
+                break
+        return seen
+
+    def _read_span_item(
+        self, path, start, end, budget, *, item_cap=READ_ITEM_MAX_BYTES, cursor=None
+    ):
+        row = self.file_record(path)
+        state = row["state"] if row else "not_found"
+        if state != "readable":
+            return dict(path=path, status=state), 0
+        raw = row["utf8"]
+        offsets = [
+            0,
+            *(
+                i + 1
+                for i, char in enumerate(raw)
+                if char == 10 and i + 1 < len(raw)
+            ),
+        ]
+        if start > len(offsets):
+            return (
+                dict(path=path, status="line_out_of_range", line_count=len(offsets)),
+                0,
+            )
+        left, right = (
+            offsets[start - 1],
+            offsets[end] if end < len(offsets) else len(raw),
+        )
+        identity = digest(self.snapshot, path, start, end, "original")
+        pos = left + offset_for(cursor, identity)
+        if not left <= pos <= right or utf8_boundary(raw, pos) != pos:
+            raise ValueError("invalid_read_cursor_offset")
+        item_budget = min(budget, item_cap)
+        tail = utf8_boundary(raw, min(pos + item_budget, right))
+        locations = line_map(raw)
+        item = dict(
+            path=path,
+            status="matched",
+            text=raw[pos:tail].decode(),
+            start_line=locations(pos),
+            end_line=locations(max(pos, tail - 1)),
+            start_byte=pos,
+            end_byte=tail,
+            blob_id=row["blob"],
+            encoding=row["encoding"],
+            next_cursor=cursor_for(identity, tail - left) if tail < right else None,
+        )
+        return item, tail - pos
+
+    def _attach_definition_sources(self, items):
+        budget = DEF_SOURCE_TOTAL_MAX_BYTES
+        for item in items[:DEF_SOURCE_MAX_ITEMS]:
+            if budget <= 0:
+                break
+            path = item["path"]
+            def_start, def_end = item["start_line"], item["end_line"]
+            src, used = self._read_span_item(
+                path,
+                def_start,
+                def_end,
+                budget,
+                item_cap=DEF_SOURCE_ITEM_MAX_BYTES,
+            )
+            budget -= used
+            if src.get("status") == "matched" and src.get("text"):
+                src["truncated"] = src.get("next_cursor") is not None
+                if src["truncated"] and src["end_line"] < def_end:
+                    omitted = self.omitted_symbols_for_file(
+                        path,
+                        [(src["start_line"], src["end_line"])],
+                        limit=6,
+                        within_range=(src["end_line"] + 1, def_end),
+                    )
+                    if omitted:
+                        src["omitted_symbols"] = omitted
+                item["source"] = src
+            # Compact static relation summary (<=4 out + <=4 in CALLS/INHERITS)
+            sid = item["symbol_id"]
+            out_rows = self.edge_rows(sid, "out", ("CALLS", "INHERITS"), 4)
+            in_rows = self.edge_rows(sid, "in", ("CALLS", "INHERITS"), 4)
+            neighbor_ids = [r["dst"] for r in out_rows] + [r["src"] for r in in_rows]
+            neighbors = {n["symbol_id"]: n for n in self.nodes(neighbor_ids)}
+            summary = {}
+            out_list = []
+            for r in out_rows:
+                n = neighbors.get(r["dst"])
+                if n and n["symbol_id"] != sid:
+                    entry = f"{r['kind']}:{n['name']} ({n['path']}:{n['start_line']})"
+                    if entry not in out_list:
+                        out_list.append(entry)
+            in_list = []
+            for r in in_rows:
+                n = neighbors.get(r["src"])
+                if n and n["symbol_id"] != sid:
+                    entry = f"{r['kind']}:{n['name']} ({n['path']}:{n['start_line']})"
+                    if entry not in in_list:
+                        in_list.append(entry)
+            if out_list:
+                summary["out"] = out_list
+            if in_list:
+                summary["in"] = in_list
+            if summary:
+                item["relations_summary"] = summary
+
+    def find_definitions(
+        self, name=None, path=None, line=None, limit=25, cursor=None, include_source=False
+    ):
         if (
             not name
             and path is None
@@ -391,6 +584,8 @@ class Investigation:
                 if row["id"] not in parents
                 and (row["kind"] != "file" or state in {"parsed", "syntax_error"})
             ]
+            if include_source and items:
+                self._attach_definition_sources(items)
             return dict(
                 items=items,
                 status="ambiguous"
@@ -432,7 +627,7 @@ class Investigation:
             cursor,
             digest(self.index, "definition", name, scope),
         )
-        return dict(
+        result = dict(
             items=items,
             status="ambiguous"
             if name and (len(items) > 1 or next_cursor)
@@ -442,6 +637,15 @@ class Investigation:
             next_cursor=next_cursor,
             coverage=self.coverage(scope) if scope and not name else self.coverage(),
         )
+        if include_source:
+            if name:
+                if items:
+                    self._attach_definition_sources(items)
+            else:
+                result["source_note"] = (
+                    "include_source only applies to name or path+line lookups."
+                )
+        return result
 
     def edge_rows(self, actor, direction, kinds, limit):
         actor_row = self.graph.execute(
@@ -658,59 +862,35 @@ class Investigation:
 
     def read_lines(self, ranges):
         items, budget = [], READ_BATCH_MAX_BYTES
+        covered_by_path: dict[str, list[tuple[int, int]]] = {}
         for request in ranges:
             path = path_value(request["path"])
             start, end = request["start_line"], request["end_line"]
             if start > end:
                 raise ValueError("invalid_line_interval")
-            row = self.file_record(path)
-            state = row["state"] if row else "not_found"
-            if state != "readable":
-                items.append(dict(path=path, status=state))
-                continue
-            raw = row["utf8"]
-            offsets = [
-                0,
-                *(
-                    i + 1
-                    for i, char in enumerate(raw)
-                    if char == 10 and i + 1 < len(raw)
-                ),
-            ]
-            if start > len(offsets):
-                items.append(
-                    dict(path=path, status="line_out_of_range", line_count=len(offsets))
-                )
-                continue
-            left, right = (
-                offsets[start - 1],
-                offsets[end] if end < len(offsets) else len(raw),
+            item, used = self._read_span_item(
+                path,
+                start,
+                end,
+                budget,
+                item_cap=READ_ITEM_MAX_BYTES,
+                cursor=request.get("cursor"),
             )
-            identity = digest(self.snapshot, path, start, end, "original")
-            pos = left + offset_for(request.get("cursor"), identity)
-            if not left <= pos <= right or utf8_boundary(raw, pos) != pos:
-                raise ValueError("invalid_read_cursor_offset")
-            item_budget = min(budget, READ_ITEM_MAX_BYTES)
-            tail = utf8_boundary(raw, min(pos + item_budget, right))
-            budget -= tail - pos
-            locations = line_map(raw)
-            items.append(
-                dict(
-                    path=path,
-                    status="matched",
-                    text=raw[pos:tail].decode(),
-                    start_line=locations(pos),
-                    end_line=locations(max(pos, tail - 1)),
-                    start_byte=pos,
-                    end_byte=tail,
-                    blob_id=row["blob"],
-                    encoding=row["encoding"],
-                    next_cursor=cursor_for(identity, tail - left)
-                    if tail < right
-                    else None,
+            budget -= used
+            items.append(item)
+            if item.get("status") == "matched" and item.get("text"):
+                covered_by_path.setdefault(path, []).append(
+                    (item["start_line"], item["end_line"])
                 )
-            )
-        return dict(items=items)
+        result = dict(items=items)
+        omitted_by_path = {}
+        for path, intervals in covered_by_path.items():
+            omitted = self.omitted_symbols_for_file(path, intervals, limit=5)
+            if omitted:
+                omitted_by_path[path] = omitted
+        if omitted_by_path:
+            result["omitted_symbols"] = omitted_by_path
+        return result
 
     def explore_behavior(self, question, keywords=None, symbol_ids=None, path=""):
         from .explore import explore

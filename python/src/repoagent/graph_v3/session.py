@@ -38,7 +38,7 @@ def object_schema(fields, required=()):
 
 SCHEMAS = {
     "list_files": (
-        "List paths by dir, glob, or language with readability and graph coverage.",
+        "List paths by dir/glob/language with graph coverage.",
         object_schema(
             {
                 "path": PATH | {"description": "Start dir"},
@@ -50,37 +50,38 @@ SCHEMAS = {
         ),
     ),
     "find_text": (
-        "Find literal or regex matches (or per-file counts via output_mode=files) in readable files.",
+        "Search literal/regex text (or per-file counts via output_mode=files).",
         object_schema(
             {
-                "text": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Literal or regex"},
+                "text": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Literal/regex"},
                 "path": PATH | {"description": "Dir/file scope"},
                 "language": LANGUAGE,
-                "regex": {"type": "boolean", "description": "Regex mode"},
+                "regex": {"type": "boolean", "description": "Regex"},
                 "case_sensitive": {"type": "boolean", "description": "Default true"},
-                "output_mode": {"enum": ["matches", "files"], "description": "matches or files"},
+                "output_mode": {"enum": ["matches", "files"], "description": "matches|files"},
                 **PAGE_FIELDS,
             },
             ("text",),
         ),
     ),
     "find_definitions": (
-        "Find definitions by name, file outline by path, or enclosing decl by path+line.",
+        "Find defs (name, path outline, path+line); include_source=true adds source+relations.",
         object_schema(
             {
-                "name": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Symbol name (not with line)"},
-                "path": PATH | {"description": "File/dir (path-only=outline)"},
-                "line": LINE | {"description": "Line (with path, no name)"},
+                "name": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Symbol name"},
+                "path": PATH | {"description": "File/dir (outline)"},
+                "line": LINE | {"description": "Line (with path)"},
+                "include_source": {"type": "boolean", "description": "Inline source+relations (<=3)"},
                 **PAGE_FIELDS,
             }
         ),
     ),
     "query_relations": (
-        "Query static relations from symbol_id by direction, kinds, max_depth, or target_id.",
+        "Query static relations from symbol_id (direction, kinds, max_depth, target_id).",
         object_schema(
             {
-                "symbol_id": ID | {"description": "Start symbol_id"},
-                "target_id": ID | {"description": "Target ID (shortest path)"},
+                "symbol_id": ID | {"description": "Start ID"},
+                "target_id": ID | {"description": "Target ID"},
                 "direction": {"enum": ["in", "out"], "description": "out=callees/bases;in=callers/subclasses"},
                 "kinds": {
                     "type": "array",
@@ -95,14 +96,14 @@ SCHEMAS = {
         ),
     ),
     "read_lines": (
-        "Batch-read up to 8 source ranges; use cursor to continue truncated spans.",
+        "Batch-read <=8 ranges; cursor continues truncated spans.",
         object_schema(
             {
                 "ranges": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 8,
-                    "description": "Batch ranges (max 8)",
+                    "description": "Ranges (<=8)",
                     "items": object_schema(
                         {
                             "path": PATH,
@@ -118,18 +119,18 @@ SCHEMAS = {
         ),
     ),
     "explore_behavior": (
-        "Retrieve candidate definitions, 2-hop out + 1-hop in relations, cited snippets, and related_files from a behavior question.",
+        "Hybrid search: defs, 2-hop out/1-hop in relations, snippets, related_files, omitted_symbols.",
         object_schema(
             {
-                "question": {"type": "string", "minLength": 1, "maxLength": 2400, "description": "Behavior question (only required)"},
+                "question": {"type": "string", "minLength": 1, "maxLength": 2400, "description": "Question (required)"},
                 "keywords": {
                     "type": "array",
                     "maxItems": 8,
                     "items": {"type": "string", "minLength": 1, "maxLength": 160},
-                    "description": "Optional keywords",
+                    "description": "Keywords",
                 },
-                "symbol_ids": {"type": "array", "maxItems": 8, "items": ID, "description": "Optional (omit if unknown)"},
-                "path": PATH | {"description": "Optional dir scope"},
+                "symbol_ids": {"type": "array", "maxItems": 8, "items": ID, "description": "Optional IDs"},
+                "path": PATH | {"description": "Dir scope"},
             },
             ("question",),
         ),

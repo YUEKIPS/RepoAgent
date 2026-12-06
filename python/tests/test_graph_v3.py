@@ -956,3 +956,83 @@ def test_explore_behavior_class_seed_bridges_methods(tmp_path):
         # Endpoint closure invariant still holds strictly.
         assert all(r["source"] in def_by_id and r["target"] in def_by_id for r in res["relations"])
 
+
+def test_find_definitions_include_source_and_omitted_gap_markers(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.explore import MAX_BYTES
+    from repoagent.graph_v3.index import build, json_text
+    from repoagent.graph_v3.session import InvestigationSession
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_def_src_gaps"
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "src" / "pkg" / "auth.py").write_text(
+        "def build_headers(token):\n"
+        "    return {'X-Auth-Token': token}\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "client.py").write_text(
+        "from pkg.auth import build_headers\n\n"
+        "class Client:\n"
+        "    def __init__(self, token):\n"
+        "        self.token = token\n"
+        "        self.ready = True\n"
+        "        self.retries = 3\n\n"
+        "    def create_session(self):\n"
+        "        headers = build_headers(self.token)\n"
+        "        return {'headers': headers}\n\n"
+        "    def submit(self, payload):\n"
+        "        sess = self.create_session()\n"
+        "        return sess, payload\n",
+        encoding="utf-8",
+    )
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with closing(Investigation(root, snap)) as inv:
+        # 1. name + include_source=True returns source body + compact relations_summary.
+        res = inv.find_definitions(name="create_session", include_source=True)
+        assert len(res["items"]) == 1
+        item = res["items"][0]
+        assert item["source"]["status"] == "matched"
+        assert "build_headers(self.token)" in item["source"]["text"]
+        assert item["source"]["truncated"] is False
+        rel_sum = item.get("relations_summary") or {}
+        assert any("build_headers" in x for x in rel_sum.get("out", [])), rel_sum
+        assert any("submit" in x for x in rel_sum.get("in", [])), rel_sum
+
+        # 2. path-only outline mode ignores include_source cleanly.
+        outline = inv.find_definitions(path="src/pkg/client.py", include_source=True)
+        assert "source_note" in outline
+        assert all("source" not in it for it in outline["items"])
+
+        # 3. read_lines skipping middle method reports Client.create_session as first omitted_symbols gap!
+        rl = inv.read_lines(
+            [
+                {"path": "src/pkg/client.py", "start_line": 3, "end_line": 7},
+                {"path": "src/pkg/client.py", "start_line": 13, "end_line": 15},
+            ]
+        )
+        omitted = (rl.get("omitted_symbols") or {}).get("src/pkg/client.py") or []
+        assert omitted and omitted[0].startswith("Client.create_session:9-11"), omitted
+
+        # 4. explore_behavior stays within MAX_BYTES and preserves valid structure.
+        session = InvestigationSession(root, inv)
+        exp = session.call(
+            "explore_behavior",
+            {"question": "How does Client authenticate sessions and submit payloads?"},
+        )
+        assert exp["ok"], exp
+        assert len(json_text(exp["result"]).encode()) <= MAX_BYTES
+
+

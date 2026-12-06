@@ -949,3 +949,34 @@ def test_invalid_model_tool_arguments_retries_without_polluting_protocol_state(p
             note.get("instruction") == TOOL_ARGS_RETRY_INSTRUCTION
             for note in model.requests[1].observation_notes
         )
+
+
+def test_find_definitions_include_source_registers_citable_evidence(prepared_graph):
+    root, snapshot, _ = prepared_graph
+    with (
+        closing(Investigation(root, snapshot)) as inv,
+        closing(InvestigationSession(root, inv, "def-inline-evidence")) as session,
+    ):
+        answers = GraphAnswers(session)
+        model = ScriptedModel(
+            [
+                {
+                    "kind": "tool_call",
+                    "tool_call": {
+                        "call_id": "d1",
+                        "name": "find_definitions",
+                        "arguments": {"name": "submit", "include_source": True},
+                    },
+                },
+                answer("E1", "Function `submit` validates inventory in `checkout.py`."),
+            ]
+        )
+        out = answers.ask("What does submit do?", model)
+        assert out["execution_status"] == "SUCCEEDED", out
+        assert out["citation_validation"] == "complete"
+        assert len(out["citations"]) == 1
+        assert out["citations"][0]["path"] == "checkout.py"
+        # Preview works identically to read_lines citations.
+        preview = answers.preview(out["turn_id"], 0)
+        assert "def submit" in preview["text"]
+
