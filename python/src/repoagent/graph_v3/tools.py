@@ -182,15 +182,18 @@ class Investigation:
         return dict(counts)
 
     def nodes(self, ids):
-        return [
-            node_item(row)
-            for item in dict.fromkeys(ids)
-            if (
-                row := self.graph.execute(
-                    "SELECT * FROM node WHERE id=?", (item,)
-                ).fetchone()
-            )
-        ]
+        unique = list(dict.fromkeys(ids))
+        if not unique:
+            return []
+        found = {}
+        for i in range(0, len(unique), 500):
+            chunk = unique[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in self.graph.execute(
+                f"SELECT * FROM node WHERE id IN ({placeholders})", chunk
+            ):
+                found[row["id"]] = node_item(row)
+        return [found[item] for item in unique if item in found]
 
     def list_files(
         self, path="", pattern=None, language=None, depth=None, limit=30, cursor=None

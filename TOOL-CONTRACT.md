@@ -1,4 +1,4 @@
-# RepoAgent `graph_v3` 工具与证据契约（v1.2.0）
+# RepoAgent `graph_v3` 工具与证据契约（v1.2.1）
 
 当前主链路（`repoagent` CLI、`repoagent-graph` 与 `repoagent web`）统一运行在固定版本只读代码图谱引擎 `graph_v3` 之上，不执行或修改目标仓库代码。
 
@@ -9,17 +9,17 @@
 1. **`list_files(path?, pattern?, language?, depth?, limit?, cursor?)`**
    - 按目录、glob 模式、语言或深度列出仓库文件路径与图谱覆盖状态，用于摸清目录结构与缩小范围。
 2. **`find_text(text, path?, language?, regex?, case_sensitive?, output_mode?, limit?, cursor?)`**
-   - 支持原样字面量与正则表达式（`regex=true`）、大小写开关（`case_sensitive`，默认 `true`），以及 `output_mode="matches"`（逐行命中预览）与 `output_mode="files"`（按文件聚合计数与首行预览，适合全仓定位调用面与测试/配置）。
+   - 支持原样字面量与正则表达式（`regex=true`）、大小写开关（`case_sensitive`，默认 `true`），以及 `output_mode="matches"`（逐行命中预览）与 `output_mode="files"`（按文件聚合计数与首行预览，适合全仓定位调用面与测试/配置）；当字面量模式返回 0 命中且查询串呈典型正则形态时，自动返回确定性 `hint` 提示改用 `regex=true`。
 3. **`find_definitions(name?, path?, line?, limit?, cursor?)`**
    - 支持三种模式并返回定义位置及 64 位 `symbol_id`：按 `name` 查定义（支持跨顶层目录入度核心根优先排序，避免被示例/测试同名定义挤占）、仅传 `path` 列出全文件定义大纲、或传 `path + line`（与 `name` 互斥）定位包裹该行的最内层声明。
 4. **`query_relations(symbol_id, target_id?, direction?, kinds?, max_depth?)`**
-   - 基于静态代码图谱（`INDEX_RULES = graph-facts-5/structure-2/fts-1`，含沿 `INHERITS` 继承链解析 `self`/`cls`/`this` 跨基类/Mixin 调用与 Python `__init__.py` re-export/子模块穿透）查询 `CALLS / IMPORTS / INHERITS / CONTAINS` 关系；
+   - 基于静态代码图谱（`INDEX_RULES = graph-facts-6/structure-2/fts-1`，含沿 `INHERITS` 继承链解析 `self`/`cls`/`this` 跨基类/Mixin 调用、Python `__init__.py` re-export/子模块穿透与 JS/TS barrel `export { ... } from` / `export * from` 穿透）查询 `CALLS / IMPORTS / INHERITS / CONTAINS` 关系；
    - 支持 `direction="out"`（被调/基类/依赖，行为边与核心根优先）与 `direction="in"`（调用方/子类，同子树与核心根优先）、`max_depth`（1–3 跳）及 `target_id`（最短静态关系路径）。
 5. **`read_lines(ranges=[{path, start_line, end_line, cursor?}])`**
    - 批量读取固定版本的源码原文（单次最多 8 段，批量总字节上限 `36 KiB`，单段上限 `16 KiB`），返回可引用的 `evidence_ids` 及截断时的 `next_cursor`。
 6. **`explore_behavior(question, keywords?, symbol_ids?, path?)`**
-   - 开放式机制/原理/跨文件问题的综合检索入口（唯一必填 `question`，`symbol_ids` 可选）；单次调用完成词法 FTS5 / 可选 LocalE5 向量检索（核心根温和加权）+ 防泛词刷屏的精确锚点 + 多起点轮询 2 跳 `out` / 1 跳 `in` 图扩展；
-   - 在 `28 KiB` 响应预算内直接产出最多 `6 文件 / 220 行` 带 `evidence_ids` 的源码片段 `windows`、窗口外核心优先的关联文件清单 `related_files`，以及边驱动原子成对写入的双向 `relations` 与对应端点 `definitions`。
+   - 开放式机制/原理/跨文件问题的综合检索入口（唯一必填 `question`，`symbol_ids` 可选）；单次调用完成词法 FTS5 / 可选 LocalE5 向量检索（核心根温和加权）+ 防泛词刷屏的精确锚点 + 类种子→子方法桥接 + 多起点轮询 2 跳 `out` / 1 跳 `in` 图扩展；
+   - 在 `28 KiB` 响应预算内直接产出最多 `6 文件 / 220 行` 带 `evidence_ids` 的源码片段 `windows`、窗口外核心优先的关联文件清单 `related_files`，以及边驱动原子成对写入、自环降权与边对去重的双向 `relations` 和对应端点 `definitions`。
 
 ## 段落引用与证据协议（`graph-answer-v3`）
 

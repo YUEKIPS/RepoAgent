@@ -831,3 +831,128 @@ def test_find_text_regex_hint_on_empty_literal_match(tmp_path):
         # 3. Explicit regex=True finds both functions with no hint.
         rx = inv.find_text("run_alpha|run_beta", regex=True)
         assert len(rx["items"]) == 2 and "hint" not in rx
+
+
+def test_ts_barrel_reexport_resolution(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.index import build
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_ts_barrel"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "service.ts").write_text(
+        "export class Service {\n"
+        "  run(): number {\n"
+        "    return 42;\n"
+        "  }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "utils.ts").write_text(
+        "export function helper(x: number): number {\n"
+        "  return x + 1;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "index.ts").write_text(
+        "export { Service as ApiService } from './service';\n"
+        "export * from './utils';\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "app.ts").write_text(
+        "import { ApiService, helper } from './index';\n"
+        "export function main(): number {\n"
+        "  const svc = new ApiService();\n"
+        "  return helper(svc.run());\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with closing(Investigation(root, snap)) as inv:
+        main_id = inv.find_definitions(name="main", path="src/app.ts")["items"][0]["symbol_id"]
+        helper_id = inv.find_definitions(name="helper", path="src/utils.ts")["items"][0]["symbol_id"]
+        service_id = inv.find_definitions(name="Service", path="src/service.ts")["items"][0]["symbol_id"]
+
+        # Direct CALLS from main -> helper resolved through `export * from './utils'`
+        main_out = inv.query_relations(main_id, kinds=["CALLS"], direction="out")
+        assert any(r["target"] == helper_id for r in main_out["relations"]), main_out
+
+        # File-level IMPORTS from src/app.ts bind through named alias & star barrel re-exports
+        app_file_id = inv.graph.execute(
+            "SELECT id FROM node WHERE path='src/app.ts' AND kind='file'"
+        ).fetchone()["id"]
+        app_imp = inv.query_relations(app_file_id, kinds=["IMPORTS"], direction="out")
+        imp_targets = {r["target"] for r in app_imp["relations"]}
+        assert service_id in imp_targets, app_imp
+        assert helper_id in imp_targets, app_imp
+
+
+def test_explore_behavior_class_seed_bridges_methods(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.index import build
+    from repoagent.graph_v3.session import InvestigationSession
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_class_bridge"
+    (repo / "src" / "mycore").mkdir(parents=True)
+    (repo / "src" / "mycore" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "src" / "mycore" / "process.py").write_text(
+        "def spawn_worker(name):\n"
+        "    return f'worker:{name}'\n\n"
+        "def drain_queue(items):\n"
+        "    return list(items)\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "mycore" / "manager.py").write_text(
+        "from mycore.process import spawn_worker, drain_queue\n\n"
+        "class WorkerManager:\n"
+        "    def __init__(self, workers):\n"
+        "        self.workers = workers\n\n"
+        "    def manage(self):\n"
+        "        launched = [spawn_worker(w) for w in self.workers]\n"
+        "        return drain_queue(launched)\n",
+        encoding="utf-8",
+    )
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with closing(Investigation(root, snap)) as inv:
+        session = InvestigationSession(snap, inv)
+        # Question names only the class WorkerManager (not its method 'manage').
+        exp = session.call(
+            "explore_behavior",
+            {"question": "How does WorkerManager supervise worker lifecycle?"},
+        )
+        assert exp["ok"], exp
+        res = exp["result"]
+        def_by_id = {n["symbol_id"]: n for n in res["anchors"] + res["definitions"]}
+        called_targets = {
+            def_by_id[r["target"]]["name"]
+            for r in res["relations"]
+            if r["kind"] == "CALLS" and r["target"] in def_by_id
+        }
+        assert "spawn_worker" in called_targets, res["relations"]
+        assert "drain_queue" in called_targets, res["relations"]
+        # Endpoint closure invariant still holds strictly.
+        assert all(r["source"] in def_by_id and r["target"] in def_by_id for r in res["relations"])
+

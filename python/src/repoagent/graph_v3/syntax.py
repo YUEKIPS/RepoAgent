@@ -262,6 +262,10 @@ def import_targets(raw, node, language):
         if not path:
             return
         yield path, "", ""
+        if node.type == "export_statement" and any(
+            child.type == "*" for child in node.children
+        ):
+            yield path, "*", "*"
         for item in walk(node):
             if item.type in {"import_specifier", "export_specifier"}:
                 name = text(raw, field(item, "name"))
@@ -513,6 +517,9 @@ def extract(path, raw, language):
                         alias,
                         imported,
                         declaration=node.type == "mod_item",
+                        qualifier="reexport"
+                        if node.type == "export_statement"
+                        else "",
                     )
                 )
         if node.type in CALLS.get(language, ()):
