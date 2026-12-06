@@ -6,7 +6,7 @@
 
 RepoAgent 是一个在本地运行的代码仓库问答工具。添加公开 GitHub 仓库后，可以询问功能实现、调用流程或异常条件，并通过回答中的文件路径、行号和源码片段核对结论。
 
-版本 **v1.2.0-rc.1**，统一图谱问答主干版（CLI 与 Web 本地服务均由 `graph_v3` 驱动，支持可选 MemP 程序性记忆）。
+版本 **v1.2.0**，统一图谱问答稳定版（CLI 与 Web 本地服务均由 `graph_v3` 驱动，支持可选 MemP 程序性记忆）。
 
 ## 图谱问答与统一命令行
 
@@ -40,9 +40,9 @@ $snapshot = (& $cli prepare ./example-repository --ref HEAD | ConvertFrom-Json).
 
 MemP（Procedural Memory）用于沉淀并复用跨仓库的高质量源码调查策略与工具避坑经验（`anti_patterns`），**与仓库代码向量完全解耦**：可保持仓库纯图谱索引，仅对程序性记忆启用独立的本地 ONNX 向量模型或在线 Embedding 接口。
 
-### 1. 开箱导入预训练全局种子库（52 条，0 仓库泄露）
+### 1. 开箱导入预训练全局种子库（49 条 `v7`，0 仓库泄露）
 
-项目内置了 52 条经去领域化与防漂移校验的跨仓全局程序性记忆种子 [config/memp-global-seed.json](config/memp-global-seed.json)，导入即可在 `ask` 或 `web` 中启用：
+项目内置了 49 条经去领域化与防漂移校验的跨仓全局程序性记忆种子 [config/memp-global-seed.json](config/memp-global-seed.json)，导入即可在 `ask` 或 `web` 中启用：
 
 ```powershell
 # 1. 导入内置全局种子库到默认记忆库

@@ -1,14 +1,15 @@
-# feat/graph-v3-memp（2026-12-05，基于 v1.2.0-rc.1）
+# v1.2.0（2026-12-06）
 
-将 CLI 与 Web 主链路统一切换至 `graph_v3`，完整集成可选程序性记忆（MemP），并补充防漂移更新与确定性解析容错：
+首个统一 `graph_v3` + 可选程序性记忆（MemP）稳定正式版（基于 `v1.2.0-rc.1` 演进并完成跨仓双基准与盲测验收）：
 
-- **主链路统一与瘦身**：`repoagent` 主命令与 `repoagent.web` 均切至 `graph_v3` 驱动，清理 34 个旧版遗留模块；统一英文 `v2` 主提示词与 `find_definitions → query_relations` 显式衔接引导，新增 `--prompt-profile v2|legacy` 与 `--max-tool-calls` 参数透传。
-- **程序性记忆（MemP）全栈实现**：新增 `repoagent.graph_v3.memory` 包与 `repoagent memory` 子命令（`train / build / retrieve / list / inspect / export / import / stats / prune`），支持 `proceduralization`、`global / repo / layered` 作用域、反向因果轨迹裁剪、LLM 关键词提取（`--memory-llm-keywords`）与 KV Cache 前缀稳定注入。
-- **独立向量检索解耦**：引入原生 `sqlite-vec` 索引与可插拔 `LocalOnnxEmbedder`（原生兼容 `Qwen3-Embedding-0.6B-ONNX` / BGE / Nomic / E5）及在线 `OpenAICompatibleEmbedder`（`--memory-embed-config`），新增 `--memory-model-dir` 将 MemP 向量库与仓库纯图谱彻底解耦。
-- **证据引导更新与 `v6` 防漂移去领域化**：新增 `evidence_eval.py` 与 `memory train --reference-evidence` 确定性标量反馈；定参单条精准召回门控（`vector_min_score=0.48`、`second_entry_min_score=0.58`）与高相似修订门控（`adjust_min_score=0.56`），对 `global` 记忆实行脚本不可变防漂移与去领域化/反结论前锚定蒸馏；附带 52 条 0 泄露全局种子库 [config/memp-global-seed.json](config/memp-global-seed.json)。
-- **响应解析与健壮性增强**：新增零成本确定性 JSON 非法反斜杠转义修复（`models/response_json.py`），在连续 190 轮真实模型调用中实现 0 次 `invalid_model_response`；关闭 MemP 辅助 JSON 调用的 DeepSeek thinking 模式。
-- **KV 前缀缓存保活与结构化 Markdown 输出（P0-v2 + P1 + P2b）**：修复 `cache_context.py` 在 `cite_by_id` 无工具轮改写 `tool_choice="none"` 导致 DeepSeek KV 前缀缓存全线击穿的缺陷（默认保持 `tool_choice="auto"` 并在 `host_control` 显式写入 `tools_enabled=false` + `retrieval_stop_reason`，辅以单次违规回退 `tool_choice="none"` 兜底，终轮缓存命中率由 `66.9% → 95.1%`）；升级结构化 Markdown 回答规范与 `## Summary` 正向收尾、区分框架隐式约定与未生效代码、收紧 `limitations` 门槛并将非空范围说明独立渲染为 `> **Scope notes**` 块，保留完整宿主级 ID 引用校验。
-- **只读工具层增强（P2）**：`find_text` 新增 `regex`、`case_sensitive` 与文件级聚合 `output_mode="files"`；`read_lines` 批量预算扩至 `36 KB`（单段上限保持 `16 KB` 防大单行溢出）；`explore_behavior` 窗口扩至 `6 文件 / 180 行 / 24 KB` 并返回窗口外高分候选路径清单 `related_files`。
+- **主链路统一与瘦身**：`repoagent` 主命令与 `repoagent.web` 均切至 `graph_v3` 驱动，清理 34 个旧版遗留模块；统一英文 `v2` 主提示词、并行工具调用引导与 `find_definitions → query_relations` 衔接，新增 `--prompt-profile v2|legacy` 与 `--max-tool-calls` 参数透传。
+- **程序性记忆（MemP）全栈实现与 `v7` 全局种子库**：新增 `repoagent.graph_v3.memory` 包与 `repoagent memory` 子命令（`train / build / retrieve / list / inspect / export / import / stats / prune`），支持 `proceduralization`、`global / repo / layered` 作用域、原生 `sqlite-vec` + 可插拔 `LocalOnnxEmbedder` / `OpenAICompatibleEmbedder`、证据引导更新、单条精准召回门控（`vector_min_score=0.48` / `second_entry_min_score=0.58`）与防漂移去领域化蒸馏；内置 49 条 0 泄露 `v7` 全局种子库 [config/memp-global-seed.json](config/memp-global-seed.json)。
+- **自由 Markdown 双外壳与 KV 前缀缓存保活（P1 + P4）**：问答主链路升级为自由 Markdown `<section id="P#" evidence="E#">...</section>` 协议（围栏感知解析、保留 JSON 向后兼容与宿主级 `validate_citations()` 强校验）与文末合并去重 `## Sources` 渲染；保持无工具终轮 `tool_choice="auto"` + `host_control` 显式收尾（终轮 KV 前缀缓存命中率 `~95%`）。
+- **静态代码图谱与检索优先级升级（P2 + P5）**：
+  - `find_text` 支持 `regex`、`case_sensitive` 与 `output_mode="files"`；`read_lines` 批量预算扩至 `36 KB`；
+  - `bindings.py` + `syntax.py`（`INDEX_RULES = graph-facts-5/structure-2/fts-1`）支持沿 `INHERITS` 继承链解析 `self`/`cls`/`this` 跨基类/Mixin 调用与 Python `__init__.py` re-export / 子模块穿透；
+  - `explore_behavior` 扩展至 2 跳 `out` + 1 跳 `in`、28 KB / 220 行 / 6 文件窗口与 `related_files`；引入无硬编码目录名的跨顶层目录入度核心根识别（`core_roots()`）、方向感知 `edge_rows` 排序、多起点 round-robin `walk`、防通用词刷屏的 `anchors()` 与 28 KB 边驱动原子成对 `relations + definitions` 写入。
+- **解析与执行容错**：新增 `response_markup.py` / `response_json.py` 确定性容错恢复、尾段 `## Summary` 证据继承、`MAX_FORMAT_RETRIES = 2` 格式重试，以及 `invalid_model_tool_arguments` 洁净可恢复重试（不污染协议续写状态）。
 
 # v1.2.0-rc.1（2026-12-02）
 
