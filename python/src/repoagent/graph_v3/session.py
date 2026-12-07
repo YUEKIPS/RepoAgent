@@ -119,7 +119,7 @@ SCHEMAS = {
         ),
     ),
     "explore_behavior": (
-        "Hybrid search: defs, relations, snippets, related_files, omitted_symbols (16KB focused on follow-up or path/symbol_ids).",
+        "Hybrid search: defs, relations, snippets, related_files, omitted_symbols, local_map (16KB focused on follow-up or path/symbol_ids).",
         object_schema(
             {
                 "question": {"type": "string", "minLength": 1, "maxLength": 2400, "description": "Topic/sub-question (re-call per subsystem)"},

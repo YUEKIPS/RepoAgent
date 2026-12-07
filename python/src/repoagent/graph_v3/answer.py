@@ -87,8 +87,8 @@ MODEL_TOOL_DESCRIPTIONS = {
         "use_when": "Batch spans; check omitted_symbols & next_cursor for skipped methods.",
     },
     "explore_behavior": {
-        "functionality": "Hybrid search -> defs, 2-hop out/1-hop in relations, snippets, related_files, omitted_symbols (16KB focused).",
-        "use_when": "Open here for flows (no symbol_id needed first); reuse with path/symbol_ids; check omitted_symbols.",
+        "functionality": "Hybrid search -> defs, 2-hop out/1-hop in relations, snippets, related_files, omitted_symbols, local_map (16KB focused).",
+        "use_when": "Open here for flows (no symbol_id needed first); reuse with path/symbol_ids; check omitted_symbols & local_map.",
     },
 }
 

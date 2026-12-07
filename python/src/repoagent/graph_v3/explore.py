@@ -5,6 +5,7 @@ from collections import defaultdict
 from itertools import zip_longest
 
 from .index import fts_expression, json_text, scope_sql
+from .local_map import build_local_map
 from .source import file_scope
 from .syntax import utf8_boundary
 from .tools import BEHAVIORAL_EDGES, node_item
@@ -27,6 +28,7 @@ FOCUSED_WINDOW_MAX_STEP_LINES = 80
 WINDOWS_TAIL_RESERVE_BYTES = 4096
 FOCUSED_TAIL_RESERVE_BYTES = 3072
 OMITTED_RESERVE_BYTES = 512
+LOCAL_MAP_RESERVE_BYTES = 640
 CORE_RRF_BOOST = 1.15
 ANCHOR_QUESTION_MAX_FREQ = 12
 ANCHOR_PER_NAME_PASS1 = 2
@@ -610,11 +612,18 @@ def explore(
         enumerate(related_reasons.items()),
         key=lambda pair: (not inv.is_core_path(pair[1][0]), pair[0]),
     )
+    rel_files_reserve = OMITTED_RESERVE_BYTES + LOCAL_MAP_RESERVE_BYTES
     for _, (rel_path, reasons) in ordered_related[:max_related]:
         entry = {"path": rel_path, "reasons": reasons[:2]}
         if related_symbols[rel_path]:
             entry["symbols"] = related_symbols[rel_path][:4]
-        if not add_item(response, "related_files", entry, max_bytes=max_bytes):
+        if not add_item(
+            response,
+            "related_files",
+            entry,
+            reserve=rel_files_reserve,
+            max_bytes=max_bytes,
+        ):
             break
     shown_by_path: dict[str, list[tuple[int, int]]] = defaultdict(list)
     for win in response["windows"]:
@@ -644,6 +653,19 @@ def explore(
         if omitted:
             omitted_map[wpath] = omitted
     available = {row["symbol_id"] for row in response["anchors"]}
+    hit_node_ids = set(available) | {row["symbol"] for row in chunks if row["symbol"]}
+    local_map = build_local_map(
+        inv,
+        shown_by_path,
+        hit_node_ids,
+        question=question,
+        relations=relations,
+        max_files=2 if is_focused else 3,
+        max_families=2 if is_focused else 3,
+    )
+    tail_map_reserve = (OMITTED_RESERVE_BYTES if omitted_map else 0) + (
+        LOCAL_MAP_RESERVE_BYTES if local_map else 0
+    )
     for edge in relations:
         if (
             edge["source"] not in nodes
@@ -658,11 +680,7 @@ def explore(
         ]
         response["definitions"].extend(missing_defs)
         response["relations"].append(edge)
-        rel_reserve = (
-            OMITTED_RESERVE_BYTES
-            if omitted_map and len(response["relations"]) > 4
-            else 0
-        )
+        rel_reserve = tail_map_reserve if len(response["relations"]) > 4 else 0
         if fits(response, reserve=rel_reserve, max_bytes=max_bytes):
             available.update(node["symbol_id"] for node in missing_defs)
         else:
@@ -680,6 +698,32 @@ def explore(
                 break
         if not response["omitted_symbols"]:
             del response["omitted_symbols"]
+    # Query-scoped local architecture coordinates (unread sibling classes + 1-hop coupled families).
+    if local_map:
+        lm_out: dict = {}
+        response["local_map"] = lm_out
+        if local_map.get("file_classes"):
+            fc_out: dict[str, list[str]] = {}
+            lm_out["file_classes"] = fc_out
+            for fpath, classes in local_map["file_classes"].items():
+                fc_out[fpath] = classes
+                if not fits(response, max_bytes=max_bytes):
+                    del fc_out[fpath]
+                    break
+            if not fc_out:
+                del lm_out["file_classes"]
+        if local_map.get("coupled_families"):
+            cf_out: list[str] = []
+            lm_out["coupled_families"] = cf_out
+            for fam in local_map["coupled_families"]:
+                cf_out.append(fam)
+                if not fits(response, max_bytes=max_bytes):
+                    cf_out.pop()
+                    break
+            if not cf_out:
+                del lm_out["coupled_families"]
+        if not lm_out:
+            del response["local_map"]
     hint = _build_follow_up_hint(response)
     if hint:
         response["follow_up_hint"] = hint

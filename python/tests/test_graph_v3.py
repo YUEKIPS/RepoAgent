@@ -1133,4 +1133,146 @@ def test_explore_behavior_caps_same_basename_window_slots(tmp_path):
         assert "pkg/parser.py" in win_files, f"Expected pkg/parser.py in {win_files}"
 
 
+def test_explore_behavior_local_map_sibling_classes_and_coupled_families(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.explore import MAX_BYTES
+    from repoagent.graph_v3.index import build, json_text
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_local_map"
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    # Large multi-class file where FarSibling sits >200 lines away from SectionReader
+    filler = "\n".join(f"    # pad line {i}" for i in range(210))
+    (repo / "src" / "pkg" / "config.py").write_text(
+        "class SetenvDict:\n"
+        "    def resolve(self, key):\n"
+        "        return key\n\n"
+        "class PaddingHelper:\n"
+        f"{filler}\n"
+        "    def noop(self):\n"
+        "        return None\n\n"
+        "class SectionReader:\n"
+        "    def expand_value(self, raw):\n"
+        "        return raw.strip()\n",
+        encoding="utf-8",
+    )
+    # Coupled inheritance family: Client -> BaseSolver <- (StructuredSolver, UnstructuredSolver)
+    (repo / "src" / "pkg" / "solver.py").write_text(
+        "class BaseSolver:\n"
+        "    def sample(self):\n"
+        "        return []\n\n"
+        "class StructuredSolver(BaseSolver):\n"
+        "    pass\n\n"
+        "class UnstructuredSolver(BaseSolver):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "client.py").write_text(
+        "from pkg.solver import StructuredSolver, UnstructuredSolver\n\n"
+        "class Client:\n"
+        "    def pick(self, structured=True):\n"
+        "        return StructuredSolver() if structured else UnstructuredSolver()\n",
+        encoding="utf-8",
+    )
+    # Same-name subclasses in distinct modules + a test subclass that must be excluded
+    (repo / "src" / "pkg" / "qpu.py").write_text(
+        "from pkg.client import Client as BaseClient\n\nclass Client(BaseClient):\n    pass\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "hybrid.py").write_text(
+        "from pkg.client import Client as BaseClient\n\nclass Client(BaseClient):\n    pass\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_client.py").write_text(
+        "from pkg.client import Client\n\nclass MockClient(Client):\n    pass\n",
+        encoding="utf-8",
+    )
+    # Isolated single-function file for zero-noise check
+    (repo / "src" / "pkg" / "qasm.py").write_text(
+        "def serialize_openqasm(op):\n"
+        "    if op == 'MidMeasureMP':\n"
+        "        raise ValueError('unsupported op')\n"
+        "    return str(op)\n",
+        encoding="utf-8",
+    )
+    # Generic exception hierarchy: omitted on non-error queries, included on error queries.
+    (repo / "src" / "pkg" / "errors.py").write_text(
+        "class PkgError(Exception):\n    pass\n\n"
+        "class AuthError(PkgError):\n    pass\n\n"
+        "class RateLimitError(PkgError):\n    pass\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "runner.py").write_text(
+        "from pkg.errors import AuthError, RateLimitError\n\n"
+        "def execute_request(flag):\n"
+        "    if flag == 1:\n"
+        "        raise AuthError('denied')\n"
+        "    if flag == 2:\n"
+        "        raise RateLimitError('slow down')\n"
+        "    return 'ok'\n",
+        encoding="utf-8",
+    )
+
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with closing(Investigation(root, snap)) as inv:
+        # 1. Large multi-class file surfaces distant sibling SetenvDict (>200 lines away).
+        r_cfg = inv.explore_behavior(
+            "How does SectionReader expand_value work?",
+            keywords=["SectionReader", "expand_value"],
+        )
+        assert len(json_text(r_cfg).encode()) <= MAX_BYTES
+        fc = (r_cfg.get("local_map") or {}).get("file_classes") or {}
+        assert "src/pkg/config.py" in fc, r_cfg.get("local_map")
+        assert any(item.startswith("SetenvDict:") for item in fc["src/pkg/config.py"]), fc
+
+        # 2. Hitting Client surfaces both disambiguated Client family (no MockClient) and coupled BaseSolver family.
+        r_cli = inv.explore_behavior(
+            "What is the Client specialization hierarchy and solver selection?",
+            keywords=["Client", "pick"],
+        )
+        assert len(json_text(r_cli).encode()) <= MAX_BYTES
+        fams = (r_cli.get("local_map") or {}).get("coupled_families") or []
+        joined = "\n".join(fams)
+        assert "BaseSolver" in joined and "StructuredSolver" in joined and "UnstructuredSolver" in joined, fams
+        assert "qpu.Client" in joined and "hybrid.Client" in joined, fams
+        assert "MockClient" not in joined, fams
+
+        # 3. Localized single-function query emits no noisy local_map.
+        r_qasm = inv.explore_behavior(
+            "Where is ValueError raised for MidMeasureMP in serialize_openqasm?",
+            keywords=["serialize_openqasm", "MidMeasureMP"],
+            path="src/pkg/qasm.py",
+        )
+        assert "local_map" not in r_qasm, r_qasm.get("local_map")
+
+        # 4. Pure exception hierarchies are suppressed unless the question asks about errors/exceptions.
+        r_run_plain = inv.explore_behavior(
+            "How does execute_request dispatch flag?",
+            keywords=["execute_request"],
+            path="src/pkg/runner.py",
+        )
+        assert "local_map" not in r_run_plain, r_run_plain.get("local_map")
+        r_run_err = inv.explore_behavior(
+            "What exceptions does execute_request raise on failure?",
+            keywords=["execute_request"],
+            path="src/pkg/runner.py",
+        )
+        err_fams = (r_run_err.get("local_map") or {}).get("coupled_families") or []
+        assert any("PkgError" in fam and "AuthError" in fam for fam in err_fams), err_fams
+
+
+
 
