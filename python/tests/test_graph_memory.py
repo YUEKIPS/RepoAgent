@@ -1939,3 +1939,64 @@ def test_v6_anti_drift_adjust_gate_and_dedomain_prompts(tmp_path):
         revised_r = store.get_entry(r_entry.memory_id)
         assert revised_r is not None and revised_r.version == 2
         assert revised_r.script == ["Read pyproject.toml and setup.cfg"]
+
+
+def test_v130_memp_prompts_and_grade_trajectory_align_with_p0c_tools():
+    from repoagent.graph_v3.memory.builder import BUILD_SYSTEM, TOOL_GOAL_DEFAULTS
+    from repoagent.graph_v3.memory.judge import JUDGE_SYSTEM
+    from repoagent.graph_v3.memory.updater import ADJUST_SYSTEM, grade_trajectory
+
+    for prompt in (BUILD_SYSTEM, ADJUST_SYSTEM, JUDGE_SYSTEM):
+        assert "include_source=true" in prompt
+        assert "omitted_symbols" in prompt
+        assert "related_files" not in prompt
+
+    assert "sibling components" in BUILD_SYSTEM
+    assert "sibling components" in JUDGE_SYSTEM
+    assert "include_source=true" in TOOL_GOAL_DEFAULTS["find_definitions"]
+    assert "omitted_symbols" in TOOL_GOAL_DEFAULTS["read_lines"]
+    assert "omitted_symbols" in TOOL_GOAL_DEFAULTS["explore_behavior"]
+
+    # grade_trajectory symmetrically counts find_definitions(include_source=true) steps with evidence_ids.
+    steps = [
+        ToolStepSummary(
+            call_id="fd_good",
+            name="find_definitions",
+            arguments={"name": "Core", "include_source": True},
+            ok=True,
+            evidence_ids=["E1"],
+            hit_count=1,
+        ),
+        *[
+            ToolStepSummary(
+                call_id=f"fd_uncited_{i}",
+                name="find_definitions",
+                arguments={"name": f"Noise{i}", "include_source": True},
+                ok=True,
+                evidence_ids=[f"E{i+10}"],
+                hit_count=1,
+            )
+            for i in range(5)
+        ],
+    ]
+    traj = TurnTrajectory(
+        session_id="s-v130",
+        turn_id="t-v130",
+        repo_key="org/demo",
+        snapshot_id="snap",
+        commit="a" * 40,
+        question="What are the core components?",
+        model_id="m1",
+        steps=steps,
+        execution_status="SUCCEEDED",
+        answer_status="answered",
+        citation_validation="complete",
+        cited_evidence_ids=["E1"],
+        cited_snippets=[{"path": "core.py"}],
+        tool_calls=6,
+        task_type="cross_layer",
+    )
+    grade, reasons = grade_trajectory(traj)
+    assert grade == "PASS_WITH_FRICTION"
+    assert any(r == "high_uncited_read_ratio:5/6" for r in reasons)
+

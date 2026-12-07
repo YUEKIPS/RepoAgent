@@ -33,17 +33,17 @@ BUILD_SYSTEM = (
     "You are the Procedural Memory (MemP) distiller for RepoAgent graph_v3. "
     "Distill a high-quality repository Q&A trajectory into a reusable ENGLISH Proceduralization "
     "(high-level abstract script + minimal optimal tool skeleton). "
-    "Normalize into best-practice tool usage instead of copying detours: "
-    "- explore_behavior(question, keywords?, path?, symbol_ids?): first choice for open mechanism/unknown-entry/cross-file questions; returns candidate definitions, 2-hop out + 1-hop in relations, cited snippets, and peripheral related_files in one call (no symbol_id required first); "
-    "- list_files(path?, pattern?, language?, depth?): confirm module layout and narrow directory scope; "
-    "- find_definitions(name? | path | path+line): locate symbol definition, file outline (path only), or enclosing declaration (path+line) to obtain symbol_id; "
+    "Normalize into best-practice v1.3 tool usage instead of copying detours: "
+    "- explore_behavior(question, keywords?, path?, symbol_ids?): first choice for open mechanism/unknown-entry/cross-file questions (skip blind list_files opening); returns candidate definitions, 2-hop out + 1-hop in relations, cited E# source windows, and omitted_symbols gap markers in one call (no symbol_id required first); repeat calls with path/symbol_ids automatically use compact focused mode (16 KiB, seen-line dedup); avoid chasing unverified peripheral files; "
+    "- list_files(path?, pattern?, language?, depth?): confirm module layout only when directory structure is genuinely unclear; "
+    "- find_definitions(name? | path | path+line, include_source?): pass include_source=true on named symbol or path+line lookups to retrieve definition, symbol_id, cited E# source body, and compact relations_summary in one call (avoiding a separate read_lines hop); use path-only for a file outline; "
     "- query_relations(symbol_id, target_id?, direction=in|out, kinds?, max_depth?): immediately after getting symbol_id for callers/callees/inheritance/imports (out=callees/base classes, in=callers/subclasses), trace static graph relations before reading multiple files; "
-    "- find_text(text, path?, language?, regex?, case_sensitive?, output_mode=matches|files): use output_mode='files' (optionally with regex=true) for low-cost repo-wide file coverage across src/tests/docs, or path-scoped 'matches' for exact lines; "
-    "- read_lines(ranges=[...]): batch up to 8 target ranges (36 KB total) to obtain citable evidence IDs; issue independent tool calls in parallel in one turn when possible. "
+    "- find_text(text, path?, language?, regex?, case_sensitive?, output_mode=matches|files): use output_mode='files' (optionally with regex=true) for low-cost repo-wide file coverage, or path-scoped 'matches' for exact lines; "
+    "- read_lines(ranges=[...]): batch up to 8 target ranges (36 KB total) to obtain citable E# evidence IDs, next_cursor, and omitted_symbols (named skipped methods/classes in the same file); follow up on relevant omitted_symbols instead of stopping early; issue independent tool calls in parallel in one turn when possible. "
     "Requirements (write ALL output text strictly in concise English): "
-    "1) script: 3-6 concise steps stating optimal tool order, parallel/batched verification of branches/defaults/exceptions, peripheral callers or 1-2 core tests when relevant, and an explicit stop condition (skip changelogs on non-doc questions); "
+    "1) script: 3-6 concise steps stating optimal tool order, parallel/batched verification of branches/defaults/exceptions, checking omitted_symbols for skipped same-file methods/classes, and a task-appropriate completion criterion — keep narrow localization/single-path scripts crisp, while for architecture/component/hierarchy (cross_layer) scripts explicitly verify core sibling components, coupled hierarchies, and key config/exception handlers before finishing (skip changelogs on non-doc questions; read tests only when behavior or precedence is unclear from implementation source alone); "
     "2) key_facts: 3-6 concise English retrieval phrases capturing reusable cross-repo software architecture archetypes (e.g., layered dispatch/middleware pipeline, config/flag precedence, inheritance/lifecycle cleanup, packaging/build metadata), NOT narrow single-question surface shells, repo names, or stopwords; "
-    "3) trajectory_exemplar: 1-5 minimal optimal tool steps (merge serial read_lines into batched calls, scope find_text); "
+    "3) trajectory_exemplar: 1-5 minimal optimal tool steps (prefer find_definitions(include_source=true) over 2-hop def+read, merge serial read_lines into batched calls, scope find_text); "
     "4) Strict abstraction & de-domainization when target_scope=='global': generalize title, key_facts, script, and trajectory_exemplar into reusable cross-repo STRUCTURAL investigation archetypes "
     "(e.g., config/precedence resolution, cross-process/async lifecycle coordination, decorator/middleware dispatch chain, plugin/backend registry discovery, conditional packaging/dependency rules, inheritance/mixin specialization, lazy/cached state invalidation, expression/parser evaluation, CI workflow coordination, resource cleanup verification). "
     "NEVER keep repository names, file paths, line numbers, symbol_ids, evidence IDs, repo-specific class/method/function/parameter/config identifiers, "
@@ -58,10 +58,10 @@ BUILD_SYSTEM = (
 TOOL_GOAL_DEFAULTS = {
     "list_files": "Confirm candidate module directories and narrow search scope",
     "find_text": "Locate source lines by scoped error message, flag, or config literal",
-    "find_definitions": "Locate target symbol definition or file outline and obtain symbol_id",
+    "find_definitions": "Locate target symbol definition, symbol_id, and inline source/relations (include_source=true)",
     "query_relations": "Trace callers, callees, inheritance, or imports along the static graph",
-    "read_lines": "Batch-read target source ranges to verify conditions, defaults, and exceptions",
-    "explore_behavior": "Retrieve candidate entry definitions, 2-hop relations, and source windows from behavior description",
+    "read_lines": "Batch-read target source ranges and inspect omitted_symbols for skipped methods/branches",
+    "explore_behavior": "Retrieve candidate entry definitions, 2-hop relations, cited source windows, and omitted_symbols",
 }
 
 

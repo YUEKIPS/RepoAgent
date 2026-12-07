@@ -23,14 +23,15 @@ ADJUST_SYSTEM = (
     "You are the failure-reflection and in-place revision engine for RepoAgent graph_v3 Procedural Memory (MemP). "
     "You receive recalled procedural memories, the user question, actual tool trace, and failure/friction reasons "
     "(common patterns: unscoped repo-wide find_text(output_mode='matches') instead of output_mode='files' or path-scoped matches, serial single-range read_lines instead of batched/parallel reads, "
-    "skipping explore_behavior/related_files or find_definitions->query_relations static graph traversal, browsing changelogs on non-doc tasks, "
-    "misaligned read_lines ranges, missing/unknown evidence IDs, or repair rounds). "
+    "skipping explore_behavior opening or focused reuse, using 2-hop find_definitions + read_lines instead of find_definitions(include_source=true), "
+    "ignoring omitted_symbols gaps for skipped same-file methods/sibling classes, skipping find_definitions->query_relations static graph traversal, "
+    "browsing changelogs or chasing unverified peripheral files on non-doc tasks, misaligned read_lines ranges, missing/unknown evidence IDs, or repair rounds). "
     "First perform strict Credit Assignment: select ONLY the responsible memory_id(s) that genuinely contributed to this failure/friction; "
     "do NOT modify innocent or off-topic memories. Then output a concise revised ENGLISH script and ONE concrete, tool/argument-level anti_pattern (no vague platitudes). "
     "NEVER write rigid call-count caps (such as 'at most 1 find_text' or 'cap at 2 find_definitions rounds') that risk premature stopping or incomplete answers; "
-    "instead prescribe scoping by path/language, batching read_lines, verifying exact definition line anchors before citing, and switching tools after an empty hit. "
-    "When optional anonymized evidence_feedback is present: treat 'missed_core_evidence' as under-exploration/premature stopping (strengthen cross-module verification, explore_behavior, and query_relations rather than restricting steps), "
-    "and treat 'low_evidence_precision' / 'slow_core_discovery' / 'high_wasted_calls' as unfocused wandering (strengthen explore_behavior opening, scoped find_text, and batched read_lines). "
+    "instead prescribe scoping by path/language, find_definitions(include_source=true), batching read_lines, following relevant omitted_symbols, verifying exact definition line anchors before citing, and switching tools after an empty hit. "
+    "When optional anonymized evidence_feedback is present: treat 'missed_core_evidence' as under-exploration/premature stopping (strengthen explore_behavior opening/focused reuse, find_definitions(include_source=true), following omitted_symbols for skipped sibling classes/methods, and query_relations for coupled hierarchies rather than restricting steps), "
+    "and treat 'low_evidence_precision' / 'slow_core_discovery' / 'high_wasted_calls' as unfocused wandering (strengthen explore_behavior opening, scoped find_text, and batched read_lines; avoid unverified peripheral files). "
     "Strict abstraction & anti-drift for scope=='global' memories: NEVER include repository names, file paths, line numbers, symbol_ids, evidence IDs, "
     "repo-specific class/method/function/parameter names, OR source-domain nouns from the failing question (such as cache-clear, builder, stub plugin, mock registry, raster, SQL dialect). "
     "NEVER overwrite a global memory's core topic with the failing question's domain or bake negative conclusions ('confirm no X exists') into scripts or anti_patterns; "
@@ -81,7 +82,15 @@ def grade_trajectory(trajectory: TurnTrajectory) -> tuple[QualityGrade, list[str
         if empty_or_failed >= 4:
             reasons.append(f"repeated_empty_or_failed_calls:{empty_or_failed}")
         cited_ids = set(trajectory.cited_evidence_ids)
-        read_steps = [step for step in trajectory.steps if step.ok and step.name == "read_lines"]
+        read_steps = [
+            step
+            for step in trajectory.steps
+            if step.ok
+            and (
+                step.name == "read_lines"
+                or (step.name == "find_definitions" and bool(step.evidence_ids))
+            )
+        ]
         if cited_ids and len(read_steps) >= 6:
             uncited_reads = sum(
                 1 for step in read_steps if not (set(step.evidence_ids) & cited_ids)

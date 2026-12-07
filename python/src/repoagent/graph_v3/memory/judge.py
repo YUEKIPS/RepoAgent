@@ -10,10 +10,10 @@ JUDGE_SYSTEM = (
     "You are the quality judge for RepoAgent graph_v3 code-repository Q&A. "
     "You receive the user question, final answer, cited source snippets, and tool trace summary. "
     "Score these three axes strictly from the supplied snippets and trace (1-5): "
-    "1) completeness: fully answers the question including key conditions, defaults, and exception branches; "
+    "1) completeness: fully answers the question including key conditions, defaults, exception branches, and (for architecture/component/hierarchy queries) core sibling components and coupled layers; "
     "2) groundedness: every claim is genuinely backed by the cited snippets (no fabrication or misaligned line range); "
-    "3) efficiency: compact tool trajectory — if total tool_calls > 20, many uncited read_lines occur, "
-    "unscoped repo-wide find_text(output_mode='matches') or serial single-range read_lines inflate rounds (repo-wide find_text(output_mode='files') and checking 1-2 core tests/build configs are good practice), or non-doc questions browse changelogs, "
+    "3) efficiency: compact tool trajectory — explore_behavior opening/focused reuse, find_definitions(include_source=true), following relevant omitted_symbols gaps, repo-wide find_text(output_mode='files'), and batched read_lines are good practice; "
+    "if total tool_calls > 20, many uncited reads occur, unscoped repo-wide find_text(output_mode='matches') or serial single-range read_lines inflate rounds, or non-doc questions browse changelogs or unrelated peripheral/test files, "
     "score efficiency <= 2 and set verdict to friction so inefficient brute-force traces are not stored as memories. "
     "If answer_status is insufficient_evidence, also judge whether source checks sufficiently confirmed the repo lacks the feature (confirmed_unanswerable). "
     'Return JSON only (write critique in concise English): {"completeness":1-5,"groundedness":1-5,"efficiency":1-5,'
