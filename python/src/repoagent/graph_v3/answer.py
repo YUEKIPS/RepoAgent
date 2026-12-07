@@ -237,9 +237,10 @@ def _strip_leaked_evidence_ids(markdown: str, evidence_ids: set[str]) -> str:
         return markdown
     id_pat = "|".join(re.escape(eid) for eid in sorted(evidence_ids, key=len, reverse=True))
     # Match parenthesized/comma-appended/standalone host E# tokens outside code fences.
-    comma_re = re.compile(rf",\s*`?(?:{id_pat})`?(?=[)\]\s,.;:]|$)")
-    paren_re = re.compile(rf"\s*\(\s*`?(?:{id_pat})`?(?:\s*,\s*`?(?:{id_pat})`?)*\s*\)")
-    bracket_re = re.compile(rf"\s*\[\s*`?(?:{id_pat})`?(?:\s*,\s*`?(?:{id_pat})`?)*\s*\]")
+    eid_seq = rf"`?(?:{id_pat})`?(?:\s*[,/]\s*`?(?:{id_pat})`?)*"
+    comma_re = re.compile(rf"(?:[,;—–]\s*){eid_seq}(?=[)\]\s,.;:]|$)")
+    paren_re = re.compile(rf"\s*\(\s*{eid_seq}\s*\)")
+    bracket_re = re.compile(rf"\s*\[\s*{eid_seq}\s*\]")
     bare_re = re.compile(rf"`(?:{id_pat})`")
     out_lines = []
     in_fence = False
