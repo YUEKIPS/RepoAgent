@@ -988,9 +988,10 @@ def test_render_answer_markdown_strips_leaked_evidence_ids_outside_code_fences()
     para = AnswerParagraph(
         paragraph_id="P1",
         markdown=(
-            "Default is `'photon'` (`geocoding.py:63`, `E16477`) and see (`E16477`, `E16478`).\n"
+            "Default is `'photon'` (`geocoding.py:63`, `E16477`), see (`E16477`, `E16478`), "
+            "and uncited session evidence (`http1.py:589-594`, E18141) (`E17798`); keep lint code E501.\n"
             "```python\n"
-            "# Keep code blocks untouched: E16477\n"
+            "# Keep code blocks untouched: E16477 E18141\n"
             "```"
         ),
         evidence_ids=["E16477", "E16478"],
@@ -999,12 +1000,21 @@ def test_render_answer_markdown_strips_leaked_evidence_ids_outside_code_fences()
         "E16477": {"path": "geocoding.py", "start_line": 60, "end_line": 70, "commit": "a" * 40},
         "E16478": {"path": "geocoding.py", "start_line": 120, "end_line": 140, "commit": "a" * 40},
     }
-    rendered = render_answer_markdown([para], citations, [], "https://github.com/org/repo")
+    rendered = render_answer_markdown(
+        [para],
+        citations,
+        [],
+        "https://github.com/org/repo",
+        known_evidence_ids={"E16477", "E16478", "E18141", "E17798"},
+    )
     body = rendered.split("## Sources")[0]
     prose, fence = body.split("```python", 1)
-    assert "E16477" not in prose and "E16478" not in prose, prose
-    assert "E16477" in fence
+    for leaked in ("E16477", "E16478", "E18141", "E17798"):
+        assert leaked not in prose, prose
+    assert "E501" in prose
+    assert "E16477" in fence and "E18141" in fence
     assert "`geocoding.py:63`" in prose
+    assert "`http1.py:589-594`" in prose
 
 
 def test_answer_polish_pass_applies_refined_answer_and_falls_back_on_error(prepared_graph):

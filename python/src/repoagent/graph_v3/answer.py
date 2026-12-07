@@ -260,8 +260,17 @@ def _strip_leaked_evidence_ids(markdown: str, evidence_ids: set[str]) -> str:
     return "\n".join(out_lines)
 
 
-def render_answer_markdown(paragraphs, citations, limitations, repository):
+def render_answer_markdown(
+    paragraphs,
+    citations,
+    limitations,
+    repository,
+    *,
+    known_evidence_ids=None,
+):
     known_eids = set(citations.keys()) if citations else set()
+    if known_evidence_ids:
+        known_eids.update(known_evidence_ids)
     sections = [
         _strip_leaked_evidence_ids(paragraph.markdown, known_eids)
         for paragraph in paragraphs
@@ -963,8 +972,11 @@ class GraphAnswerTurn:
         answer = PublishedGraphAnswer(
             answer_status=candidate.answer_status,
             answer=render_answer_markdown(
-                paragraphs, {key: value.model_dump() for key, value in citations.items()},
-                candidate.limitations, self.answers.repository,
+                paragraphs,
+                {key: value.model_dump() for key, value in citations.items()},
+                candidate.limitations,
+                self.answers.repository,
+                known_evidence_ids=visible.keys(),
             ),
             paragraphs=paragraphs,
             claims=[
