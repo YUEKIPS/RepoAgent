@@ -5,19 +5,30 @@ from collections import defaultdict
 from itertools import zip_longest
 
 from .index import fts_expression, json_text, scope_sql
+from .local_map import build_local_map
 from .source import file_scope
 from .syntax import utf8_boundary
 from .tools import BEHAVIORAL_EDGES, node_item
 
 ANCHORS = re.compile(r"[\w][\w./:-]*", re.UNICODE)
 MAX_BYTES = 28 * 1024
+FOCUSED_MAX_BYTES = 16 * 1024
 MAX_LINES = 220
+FOCUSED_MAX_LINES = 140
 MAX_FILES = 6
+FOCUSED_MAX_FILES = 4
+MAX_SAME_BASENAME_FILES = 2
 MAX_RELATED_FILES = 16
+FOCUSED_MAX_RELATED_FILES = 8
 WINDOW_EXACT_SPAN = 36
+FOCUSED_WINDOW_EXACT_SPAN = 80
 WINDOW_RETRIEVED_SPAN = 38
 WINDOW_MAX_STEP_LINES = 38
+FOCUSED_WINDOW_MAX_STEP_LINES = 80
 WINDOWS_TAIL_RESERVE_BYTES = 4096
+FOCUSED_TAIL_RESERVE_BYTES = 3072
+OMITTED_RESERVE_BYTES = 512
+LOCAL_MAP_RESERVE_BYTES = 640
 CORE_RRF_BOOST = 1.15
 ANCHOR_QUESTION_MAX_FREQ = 12
 ANCHOR_PER_NAME_PASS1 = 2
@@ -190,7 +201,7 @@ def selected_chunks(inv, word, vector, limit=16):
     return hits
 
 
-def discover(inv, question, keywords, scope, *, use_vectors=True):
+def discover(inv, question, keywords, scope, *, use_vectors=True, limit=16):
     query_text = " ".join(part for part in [question, *keywords] if part)
     word = lexical(inv, query_text, scope, 40)
     vectors, status = [], "disabled"
@@ -199,20 +210,20 @@ def discover(inv, question, keywords, scope, *, use_vectors=True):
             vectors, status = inv.vector.search(query_text, scope, 40)
         except Exception as error:
             status = f"failed:{type(error).__name__}"
-    return selected_chunks(inv, word, vectors), {
+    return selected_chunks(inv, word, vectors, limit=limit), {
         "lexical_hits": len(word),
         "vector_hits": len(vectors),
         "vector_state": status,
     }
 
 
-def fits(payload, reserve=0):
-    return len(json_text(payload).encode()) <= MAX_BYTES - 512 - reserve
+def fits(payload, reserve=0, *, max_bytes=MAX_BYTES):
+    return len(json_text(payload).encode()) <= max_bytes - 512 - reserve
 
 
-def add_item(payload, group, item, *, reserve=0):
+def add_item(payload, group, item, *, reserve=0, max_bytes=MAX_BYTES):
     payload[group].append(item)
-    if fits(payload, reserve=reserve):
+    if fits(payload, reserve=reserve, max_bytes=max_bytes):
         return True
     payload[group].pop()
     payload["truncated"] = True
@@ -345,11 +356,42 @@ def _expand_class_seeds(inv, seed, question, keywords, scope):
     return walk_seed, seed_rank
 
 
+def _build_follow_up_hint(response):
+    if response.get("windows"):
+        return "Windows above are registered as citable evidence — include their E# IDs in <section evidence=\"...\"> attributes, not in body prose."
+    return None
+
+
 def explore(
-    inv, question, keywords, symbol_ids, scope, *, use_vectors=True, expand=True
+    inv,
+    question,
+    keywords,
+    symbol_ids,
+    scope,
+    *,
+    use_vectors=True,
+    expand=True,
+    focused=None,
+    seen_lines=None,
 ):
+    is_focused = bool(symbol_ids or scope) if focused is None else bool(focused)
+    prior_seen = seen_lines or set()
+    max_bytes = FOCUSED_MAX_BYTES if is_focused else MAX_BYTES
+    max_lines = FOCUSED_MAX_LINES if is_focused else MAX_LINES
+    max_files = FOCUSED_MAX_FILES if is_focused else MAX_FILES
+    max_related = FOCUSED_MAX_RELATED_FILES if is_focused else MAX_RELATED_FILES
+    exact_span = FOCUSED_WINDOW_EXACT_SPAN if is_focused else WINDOW_EXACT_SPAN
+    max_step_lines = (
+        FOCUSED_WINDOW_MAX_STEP_LINES if is_focused else WINDOW_MAX_STEP_LINES
+    )
+    tail_reserve = (
+        FOCUSED_TAIL_RESERVE_BYTES if is_focused else WINDOWS_TAIL_RESERVE_BYTES
+    )
+    chunk_limit = 6 if symbol_ids else (10 if is_focused else 16)
+
     response = dict(
         status="index_not_ready",
+        mode="focused" if is_focused else "broad",
         anchors=[],
         candidates=[],
         definitions=[],
@@ -364,7 +406,7 @@ def explore(
         return response
     exact = anchors(inv, question, keywords, symbol_ids, scope)[:8]
     chunks, response["retrieval"] = discover(
-        inv, question, keywords, scope, use_vectors=use_vectors
+        inv, question, keywords, scope, use_vectors=use_vectors, limit=chunk_limit
     )
     response["status"] = "matched" if exact or chunks else "no_match"
     seed = list(
@@ -411,16 +453,16 @@ def explore(
         or row["symbol_id"] in explicit_set
     ]
     secondary_exact = [row for row in exact if row not in primary_exact]
-    windows = [
+    exact_windows = [
         (
             row["path"],
             row["start_line"],
-            min(row["end_line"], row["start_line"] + WINDOW_EXACT_SPAN),
+            min(row["end_line"], row["start_line"] + exact_span),
             "exact",
         )
         for row in primary_exact
     ]
-    windows += [
+    retrieved_windows = [
         (
             row["path"],
             row["line"],
@@ -429,15 +471,16 @@ def explore(
         )
         for row in chunks
     ]
-    windows += [
+    secondary_windows = [
         (
             row["path"],
             row["start_line"],
-            min(row["end_line"], row["start_line"] + WINDOW_EXACT_SPAN),
+            min(row["end_line"], row["start_line"] + exact_span),
             "exact",
         )
         for row in secondary_exact
     ]
+    relation_windows = []
     for edge in relations:
         if (
             edge["source"] not in nodes
@@ -445,31 +488,35 @@ def explore(
             or not file_scope(edge["path"], scope)
         ):
             continue
-        windows.append((edge["path"], edge["line"], edge["end_line"], "relationship"))
+        relation_windows.append((edge["path"], edge["line"], edge["end_line"], "relationship"))
         basis = edge["binding_basis"]
         if basis and file_scope(basis["path"], scope):
-            windows.append((basis["path"], basis["line"], basis["end_line"], "binding"))
+            relation_windows.append((basis["path"], basis["line"], basis["end_line"], "binding"))
         target = nodes[edge["target"]]
-        windows.append(
+        relation_windows.append(
             (
                 target["path"],
                 target["start_line"],
-                min(target["start_line"] + 16, target["end_line"]),
+                min(target["start_line"] + (24 if is_focused else 16), target["end_line"]),
                 "related_definition",
             )
         )
         if edge["source"] not in seed_set:
             src_node = nodes[edge["source"]]
-            windows.append(
+            relation_windows.append(
                 (
                     src_node["path"],
                     src_node["start_line"],
-                    min(src_node["start_line"] + 16, src_node["end_line"]),
+                    min(src_node["start_line"] + (24 if is_focused else 16), src_node["end_line"]),
                     "caller_or_subclass",
                 )
             )
+    if symbol_ids:
+        windows = exact_windows + relation_windows + retrieved_windows + secondary_windows
+    else:
+        windows = exact_windows + retrieved_windows + secondary_windows + relation_windows
     for node in exact:
-        add_item(response, "anchors", node)
+        add_item(response, "anchors", node, max_bytes=max_bytes)
     for row in chunks:
         add_item(
             response,
@@ -481,15 +528,28 @@ def explore(
                 end_line=row["end_line"],
                 symbol_id=row["symbol"],
             ),
+            max_bytes=max_bytes,
         )
+    explicit_paths = {
+        row["path"] for row in exact if row["symbol_id"] in explicit_set
+    }
     used_lines, used_files = set(), set()
+    basename_counts: dict[str, int] = defaultdict(int)
     for path, start, end, why in windows:
-        if len(used_lines) >= MAX_LINES:
+        if len(used_lines) >= max_lines:
             response["truncated"] = True
             break
-        if path not in used_files and len(used_files) >= MAX_FILES:
-            response["truncated"] = True
-            continue
+        if path not in used_files:
+            if len(used_files) >= max_files:
+                response["truncated"] = True
+                continue
+            base = path.rsplit("/", 1)[-1].lower()
+            if (
+                path not in explicit_paths
+                and basename_counts[base] >= MAX_SAME_BASENAME_FILES
+            ):
+                response["truncated"] = True
+                continue
         row = inv.file_record(path)
         if row is None or row["state"] != "readable":
             continue
@@ -497,9 +557,9 @@ def explore(
         lines = raw.split(b"\n")
         new_lines = [
             line
-            for line in range(start, min(end, len(lines), start + WINDOW_MAX_STEP_LINES) + 1)
-            if (path, line) not in used_lines
-        ][: MAX_LINES - len(used_lines)]
+            for line in range(start, min(end, len(lines), start + max_step_lines) + 1)
+            if (path, line) not in used_lines and (path, line) not in prior_seen
+        ][: max_lines - len(used_lines)]
         if not new_lines:
             continue
         material = []
@@ -510,8 +570,12 @@ def explore(
                 dict(line=line, text=data[:cut].decode(), truncated=cut < len(data))
             )
         item = dict(path=path, reason=why, lines=material)
-        if add_item(response, "windows", item, reserve=WINDOWS_TAIL_RESERVE_BYTES):
-            used_files.add(path)
+        if add_item(
+            response, "windows", item, reserve=tail_reserve, max_bytes=max_bytes
+        ):
+            if path not in used_files:
+                used_files.add(path)
+                basename_counts[path.rsplit("/", 1)[-1].lower()] += 1
             used_lines.update((path, line["line"]) for line in material)
         elif len(material) > 1:
             lo, hi, best = 1, len(material) - 1, None
@@ -519,7 +583,7 @@ def explore(
                 mid = (lo + hi) // 2
                 cand = dict(path=path, reason=why, lines=material[:mid])
                 response["windows"].append(cand)
-                ok = fits(response, reserve=WINDOWS_TAIL_RESERVE_BYTES)
+                ok = fits(response, reserve=tail_reserve, max_bytes=max_bytes)
                 response["windows"].pop()
                 if ok:
                     best = cand
@@ -528,7 +592,9 @@ def explore(
                     hi = mid - 1
             if best is not None:
                 response["windows"].append(best)
-                used_files.add(path)
+                if path not in used_files:
+                    used_files.add(path)
+                    basename_counts[path.rsplit("/", 1)[-1].lower()] += 1
                 used_lines.update((path, line["line"]) for line in best["lines"])
     related_reasons: dict[str, list[str]] = defaultdict(list)
     related_symbols: dict[str, list[str]] = defaultdict(list)
@@ -546,13 +612,60 @@ def explore(
         enumerate(related_reasons.items()),
         key=lambda pair: (not inv.is_core_path(pair[1][0]), pair[0]),
     )
-    for _, (rel_path, reasons) in ordered_related[:MAX_RELATED_FILES]:
+    rel_files_reserve = OMITTED_RESERVE_BYTES + LOCAL_MAP_RESERVE_BYTES
+    for _, (rel_path, reasons) in ordered_related[:max_related]:
         entry = {"path": rel_path, "reasons": reasons[:2]}
         if related_symbols[rel_path]:
             entry["symbols"] = related_symbols[rel_path][:4]
-        if not add_item(response, "related_files", entry):
+        if not add_item(
+            response,
+            "related_files",
+            entry,
+            reserve=rel_files_reserve,
+            max_bytes=max_bytes,
+        ):
             break
+    shown_by_path: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for win in response["windows"]:
+        lnums = [row["line"] for row in win["lines"]]
+        if lnums:
+            shown_by_path[win["path"]].append((min(lnums), max(lnums)))
+    if prior_seen:
+        prior_by_path: dict[str, list[int]] = defaultdict(list)
+        for p, ln in prior_seen:
+            if p in shown_by_path:
+                prior_by_path[p].append(ln)
+        for p, lns in prior_by_path.items():
+            lns.sort()
+            s = e = lns[0]
+            for ln in lns[1:]:
+                if ln <= e + 1:
+                    e = ln
+                else:
+                    shown_by_path[p].append((s, e))
+                    s = e = ln
+            shown_by_path[p].append((s, e))
+    omitted_map = {}
+    for wpath, intervals in shown_by_path.items():
+        omitted = inv.omitted_symbols_for_file(
+            wpath, intervals, limit=4, max_distance=160
+        )
+        if omitted:
+            omitted_map[wpath] = omitted
     available = {row["symbol_id"] for row in response["anchors"]}
+    hit_node_ids = set(available) | {row["symbol"] for row in chunks if row["symbol"]}
+    local_map = build_local_map(
+        inv,
+        shown_by_path,
+        hit_node_ids,
+        question=question,
+        relations=relations,
+        max_files=2 if is_focused else 3,
+        max_families=2 if is_focused else 3,
+    )
+    tail_map_reserve = (OMITTED_RESERVE_BYTES if omitted_map else 0) + (
+        LOCAL_MAP_RESERVE_BYTES if local_map else 0
+    )
     for edge in relations:
         if (
             edge["source"] not in nodes
@@ -567,13 +680,55 @@ def explore(
         ]
         response["definitions"].extend(missing_defs)
         response["relations"].append(edge)
-        if fits(response):
+        rel_reserve = tail_map_reserve if len(response["relations"]) > 4 else 0
+        if fits(response, reserve=rel_reserve, max_bytes=max_bytes):
             available.update(node["symbol_id"] for node in missing_defs)
         else:
             response["relations"].pop()
             if missing_defs:
                 del response["definitions"][-len(missing_defs) :]
             response["truncated"] = True
+    # Named gap markers for unread nearby/in-gap symbols in shown window files.
+    if omitted_map:
+        response["omitted_symbols"] = {}
+        for wpath, omitted in omitted_map.items():
+            response["omitted_symbols"][wpath] = omitted
+            if not fits(response, max_bytes=max_bytes):
+                del response["omitted_symbols"][wpath]
+                break
+        if not response["omitted_symbols"]:
+            del response["omitted_symbols"]
+    # Query-scoped local architecture coordinates (unread sibling classes + 1-hop coupled families).
+    if local_map:
+        lm_out: dict = {}
+        response["local_map"] = lm_out
+        if local_map.get("file_classes"):
+            fc_out: dict[str, list[str]] = {}
+            lm_out["file_classes"] = fc_out
+            for fpath, classes in local_map["file_classes"].items():
+                fc_out[fpath] = classes
+                if not fits(response, max_bytes=max_bytes):
+                    del fc_out[fpath]
+                    break
+            if not fc_out:
+                del lm_out["file_classes"]
+        if local_map.get("coupled_families"):
+            cf_out: list[str] = []
+            lm_out["coupled_families"] = cf_out
+            for fam in local_map["coupled_families"]:
+                cf_out.append(fam)
+                if not fits(response, max_bytes=max_bytes):
+                    cf_out.pop()
+                    break
+            if not cf_out:
+                del lm_out["coupled_families"]
+        if not lm_out:
+            del response["local_map"]
+    hint = _build_follow_up_hint(response)
+    if hint:
+        response["follow_up_hint"] = hint
+        if not fits(response, max_bytes=max_bytes):
+            del response["follow_up_hint"]
     remaining_nodes = sorted(
         (node for sid, node in nodes.items() if sid not in available),
         key=lambda node: (
@@ -584,6 +739,6 @@ def explore(
         ),
     )
     for node in remaining_nodes:
-        if not add_item(response, "definitions", node):
+        if not add_item(response, "definitions", node, max_bytes=max_bytes):
             break
     return response

@@ -38,7 +38,7 @@ def object_schema(fields, required=()):
 
 SCHEMAS = {
     "list_files": (
-        "List paths by dir, glob, or language with readability and graph coverage.",
+        "List paths by dir/glob/language with graph coverage.",
         object_schema(
             {
                 "path": PATH | {"description": "Start dir"},
@@ -50,37 +50,38 @@ SCHEMAS = {
         ),
     ),
     "find_text": (
-        "Find literal or regex matches (or per-file counts via output_mode=files) in readable files.",
+        "Search literal/regex text (or per-file counts via output_mode=files).",
         object_schema(
             {
-                "text": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Literal or regex"},
+                "text": {"type": "string", "minLength": 1, "maxLength": 1000, "description": "Literal/regex"},
                 "path": PATH | {"description": "Dir/file scope"},
                 "language": LANGUAGE,
-                "regex": {"type": "boolean", "description": "Regex mode"},
+                "regex": {"type": "boolean", "description": "Regex"},
                 "case_sensitive": {"type": "boolean", "description": "Default true"},
-                "output_mode": {"enum": ["matches", "files"], "description": "matches or files"},
+                "output_mode": {"enum": ["matches", "files"], "description": "matches|files"},
                 **PAGE_FIELDS,
             },
             ("text",),
         ),
     ),
     "find_definitions": (
-        "Find definitions by name, file outline by path, or enclosing decl by path+line.",
+        "Find defs (name, path outline, path+line); include_source=true adds source+relations.",
         object_schema(
             {
-                "name": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Symbol name (not with line)"},
-                "path": PATH | {"description": "File/dir (path-only=outline)"},
-                "line": LINE | {"description": "Line (with path, no name)"},
+                "name": {"type": "string", "minLength": 1, "maxLength": 512, "description": "Symbol name"},
+                "path": PATH | {"description": "File/dir (outline)"},
+                "line": LINE | {"description": "Line (with path)"},
+                "include_source": {"type": "boolean", "description": "Inline source+relations (<=3)"},
                 **PAGE_FIELDS,
             }
         ),
     ),
     "query_relations": (
-        "Query static relations from symbol_id by direction, kinds, max_depth, or target_id.",
+        "Query static relations from symbol_id (direction, kinds, max_depth, target_id).",
         object_schema(
             {
-                "symbol_id": ID | {"description": "Start symbol_id"},
-                "target_id": ID | {"description": "Target ID (shortest path)"},
+                "symbol_id": ID | {"description": "Start ID"},
+                "target_id": ID | {"description": "Target ID"},
                 "direction": {"enum": ["in", "out"], "description": "out=callees/bases;in=callers/subclasses"},
                 "kinds": {
                     "type": "array",
@@ -95,14 +96,14 @@ SCHEMAS = {
         ),
     ),
     "read_lines": (
-        "Batch-read up to 8 source ranges; use cursor to continue truncated spans.",
+        "Batch-read <=8 ranges; cursor continues truncated spans.",
         object_schema(
             {
                 "ranges": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 8,
-                    "description": "Batch ranges (max 8)",
+                    "description": "Ranges (<=8)",
                     "items": object_schema(
                         {
                             "path": PATH,
@@ -118,18 +119,18 @@ SCHEMAS = {
         ),
     ),
     "explore_behavior": (
-        "Retrieve candidate definitions, 2-hop out + 1-hop in relations, cited snippets, and related_files from a behavior question.",
+        "Hybrid search: defs, relations, snippets, related_files, omitted_symbols, local_map (16KB focused on follow-up or path/symbol_ids).",
         object_schema(
             {
-                "question": {"type": "string", "minLength": 1, "maxLength": 2400, "description": "Behavior question (only required)"},
+                "question": {"type": "string", "minLength": 1, "maxLength": 2400, "description": "Topic/sub-question (re-call per subsystem)"},
                 "keywords": {
                     "type": "array",
                     "maxItems": 8,
                     "items": {"type": "string", "minLength": 1, "maxLength": 160},
-                    "description": "Optional keywords",
+                    "description": "Keywords",
                 },
-                "symbol_ids": {"type": "array", "maxItems": 8, "items": ID, "description": "Optional (omit if unknown)"},
-                "path": PATH | {"description": "Optional dir scope"},
+                "symbol_ids": {"type": "array", "maxItems": 8, "items": ID, "description": "Optional IDs"},
+                "path": PATH | {"description": "Dir scope"},
             },
             ("question",),
         ),
@@ -257,13 +258,21 @@ def schemas_for(prompt_profile: str = "v2"):
     return LEGACY_SCHEMAS if prompt_profile == "legacy" else SCHEMAS
 
 
-def registry_for(investigation, *, prompt_profile: str = "v2"):
+def registry_for(investigation, *, prompt_profile: str = "v2", explore_context=None):
     registry = ToolRegistry()
 
-    def wrap(handler):
+    def wrap(tool_name, handler):
         def invoke(**arguments):
             try:
-                result = handler(**arguments)
+                if tool_name == "explore_behavior" and explore_context is not None:
+                    prior_explores, seen_lines = explore_context()
+                    result = handler(
+                        **arguments,
+                        focused=True if prior_explores > 0 else None,
+                        seen_lines=seen_lines or None,
+                    )
+                else:
+                    result = handler(**arguments)
             except ValueError as error:
                 raise ToolParameterError("Invalid investigation arguments") from error
             return investigation.describe() | result
@@ -276,7 +285,7 @@ def registry_for(investigation, *, prompt_profile: str = "v2"):
                 name,
                 description,
                 schema,
-                wrap(getattr(investigation, name)),
+                wrap(name, getattr(investigation, name)),
                 binding={"protocol": CONTRACT_VERSION},
             )
         )
@@ -292,7 +301,11 @@ class InvestigationSession:
             raise ValueError(f"invalid_prompt_profile: {prompt_profile}")
         self.id = session
         self.prompt_profile = prompt_profile
-        self.registry = registry_for(investigation, prompt_profile=prompt_profile)
+        self.registry = registry_for(
+            investigation,
+            prompt_profile=prompt_profile,
+            explore_context=self._explore_context,
+        )
         self.dispatcher = Dispatcher(investigation, registry=self.registry)
         self.investigation = investigation
         binding = digest(
@@ -316,6 +329,63 @@ class InvestigationSession:
 
     def close(self):
         self.db.close()
+
+    def _explore_context(self):
+        prior_explores = 0
+        seen: set[tuple[str, int]] = set()
+        rows = self.db.execute(
+            """SELECT name, result FROM event WHERE session=?
+            AND state IN ('settled','reused') AND result IS NOT NULL""",
+            (self.id,),
+        ).fetchall()
+        for row in rows:
+            name = row["name"]
+            if name == "explore_behavior":
+                prior_explores += 1
+            if name not in {"explore_behavior", "read_lines", "find_definitions"}:
+                continue
+            try:
+                outer = json.loads(row["result"])
+            except ValueError:
+                continue
+            inner = outer.get("result") if isinstance(outer, dict) else None
+            if not isinstance(inner, dict):
+                continue
+            if name == "explore_behavior":
+                for win in inner.get("windows") or ():
+                    p = win.get("path") if isinstance(win, dict) else None
+                    if not p:
+                        continue
+                    for lrow in win.get("lines") or ():
+                        ln = lrow.get("line") if isinstance(lrow, dict) else None
+                        if isinstance(ln, int):
+                            seen.add((p, ln))
+            elif name == "read_lines":
+                for item in inner.get("items") or ():
+                    if (
+                        isinstance(item, dict)
+                        and item.get("status") == "matched"
+                        and item.get("path")
+                        and isinstance(item.get("start_line"), int)
+                        and isinstance(item.get("end_line"), int)
+                    ):
+                        p = item["path"]
+                        for ln in range(item["start_line"], item["end_line"] + 1):
+                            seen.add((p, ln))
+            elif name == "find_definitions":
+                for item in inner.get("items") or ():
+                    src = item.get("source") if isinstance(item, dict) else None
+                    if (
+                        isinstance(src, dict)
+                        and src.get("status") == "matched"
+                        and src.get("path")
+                        and isinstance(src.get("start_line"), int)
+                        and isinstance(src.get("end_line"), int)
+                    ):
+                        p = src["path"]
+                        for ln in range(src["start_line"], src["end_line"] + 1):
+                            seen.add((p, ln))
+        return prior_explores, seen
 
     def call(self, name, arguments, call_id=None):
         identifier = call_id or uuid4().hex

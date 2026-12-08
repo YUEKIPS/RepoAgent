@@ -66,13 +66,44 @@ def window_ranges(raw, window):
 
 def project_source(investigation, name, result):
     """Keep paging and navigation metadata in the observation, source text in evidence."""
-    if name not in {"read_lines", "explore_behavior"}:
+    if name not in {"read_lines", "explore_behavior", "find_definitions"}:
+        return result, []
+    if name == "find_definitions" and not any(
+        isinstance(item, dict) and isinstance(item.get("source"), dict)
+        for item in (result.get("items") or [])
+    ):
         return result, []
     identity = investigation.describe()
     if any(result.get(key) != value for key, value in identity.items()):
         raise ValueError("evidence_source_mismatch")
     groups = []
     projected = result.copy()
+
+    def _verify_span_fragment(path, span):
+        file = investigation.file_record(path)
+        if (
+            file is None
+            or file["state"] != "readable"
+            or file["blob"] != span["blob_id"]
+        ):
+            raise ValueError("evidence_source_mismatch")
+        raw = file["utf8"]
+        start, end = span["start_byte"], span["end_byte"]
+        if (
+            not 0 <= start < end <= len(raw)
+            or raw[start:end] != span["text"].encode()
+        ):
+            raise ValueError("evidence_source_mismatch")
+        fragment = source_fragment(
+            path, file["blob"], raw, start, end, line_map(raw)
+        )
+        if (fragment.start_line, fragment.end_line) != (
+            span["start_line"],
+            span["end_line"],
+        ):
+            raise ValueError("evidence_source_mismatch")
+        return fragment
+
     if name == "read_lines":
         projected["items"] = []
         for item in result["items"]:
@@ -80,29 +111,22 @@ def project_source(investigation, name, result):
             projected["items"].append(view)
             if item.get("status") != "matched" or not item.get("text"):
                 continue
-            file = investigation.file_record(item["path"])
-            if (
-                file is None
-                or file["state"] != "readable"
-                or file["blob"] != item["blob_id"]
-            ):
-                raise ValueError("evidence_source_mismatch")
-            raw = file["utf8"]
-            start, end = item["start_byte"], item["end_byte"]
-            if (
-                not 0 <= start < end <= len(raw)
-                or raw[start:end] != item["text"].encode()
-            ):
-                raise ValueError("evidence_source_mismatch")
-            fragment = source_fragment(
-                item["path"], file["blob"], raw, start, end, line_map(raw)
+            groups.append((view, [_verify_span_fragment(item["path"], item)]))
+    elif name == "find_definitions":
+        projected["items"] = []
+        for item in result["items"]:
+            src = item.get("source")
+            if not isinstance(src, dict):
+                projected["items"].append(item)
+                continue
+            source_view = {k: v for k, v in src.items() if k != "text"}
+            item_view = {**item, "source": source_view}
+            projected["items"].append(item_view)
+            if src.get("status") != "matched" or not src.get("text"):
+                continue
+            groups.append(
+                (source_view, [_verify_span_fragment(item["path"], src)])
             )
-            if (fragment.start_line, fragment.end_line) != (
-                item["start_line"],
-                item["end_line"],
-            ):
-                raise ValueError("evidence_source_mismatch")
-            groups.append((view, [fragment]))
     else:
         projected["windows"] = []
         for window in result["windows"]:

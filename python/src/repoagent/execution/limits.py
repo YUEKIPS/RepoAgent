@@ -32,6 +32,7 @@ class Limits(StrictModel):
     final_request_reserve: int = Field(default=2, ge=1, le=5)
     stream: bool = True
     content_review_enabled: bool = True
+    answer_polish_enabled: bool = False
     content_review_output_tokens: int = Field(default=4096, ge=512, le=8192)
     content_review_followup_models: int = Field(default=2, ge=0, le=4)
     content_review_followup_tools: int = Field(default=4, ge=0, le=8)

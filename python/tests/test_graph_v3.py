@@ -956,3 +956,323 @@ def test_explore_behavior_class_seed_bridges_methods(tmp_path):
         # Endpoint closure invariant still holds strictly.
         assert all(r["source"] in def_by_id and r["target"] in def_by_id for r in res["relations"])
 
+
+def test_find_definitions_include_source_and_omitted_gap_markers(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.explore import MAX_BYTES
+    from repoagent.graph_v3.index import build, json_text
+    from repoagent.graph_v3.session import InvestigationSession
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_def_src_gaps"
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "src" / "pkg" / "auth.py").write_text(
+        "def build_headers(token):\n"
+        "    return {'X-Auth-Token': token}\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "client.py").write_text(
+        "from pkg.auth import build_headers\n\n"
+        "class Client:\n"
+        "    def __init__(self, token):\n"
+        "        self.token = token\n"
+        "        self.ready = True\n"
+        "        self.retries = 3\n\n"
+        "    def create_session(self):\n"
+        "        headers = build_headers(self.token)\n"
+        "        return {'headers': headers}\n\n"
+        "    def submit(self, payload):\n"
+        "        sess = self.create_session()\n"
+        "        return sess, payload\n",
+        encoding="utf-8",
+    )
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with closing(Investigation(root, snap)) as inv:
+        # 1. name + include_source=True returns source body + compact relations_summary.
+        res = inv.find_definitions(name="create_session", include_source=True)
+        assert len(res["items"]) == 1
+        item = res["items"][0]
+        assert item["source"]["status"] == "matched"
+        assert "build_headers(self.token)" in item["source"]["text"]
+        assert item["source"]["truncated"] is False
+        rel_sum = item.get("relations_summary") or {}
+        assert any("build_headers" in x for x in rel_sum.get("out", [])), rel_sum
+        assert any("submit" in x for x in rel_sum.get("in", [])), rel_sum
+
+        # 2. path-only outline mode ignores include_source cleanly.
+        outline = inv.find_definitions(path="src/pkg/client.py", include_source=True)
+        assert "source_note" in outline
+        assert all("source" not in it for it in outline["items"])
+
+        # 3. read_lines skipping middle method reports Client.create_session as first omitted_symbols gap!
+        rl = inv.read_lines(
+            [
+                {"path": "src/pkg/client.py", "start_line": 3, "end_line": 7},
+                {"path": "src/pkg/client.py", "start_line": 13, "end_line": 15},
+            ]
+        )
+        omitted = (rl.get("omitted_symbols") or {}).get("src/pkg/client.py") or []
+        assert omitted and omitted[0].startswith("Client.create_session:9-11"), omitted
+
+        # 4. explore_behavior broad vs focused mode (symbol_ids / path) stays within budgets.
+        from repoagent.graph_v3.explore import FOCUSED_MAX_BYTES
+
+        session = InvestigationSession(root, inv)
+        exp = session.call(
+            "explore_behavior",
+            {"question": "How does Client authenticate sessions and submit payloads?"},
+        )
+        assert exp["ok"], exp
+        assert exp["result"]["mode"] == "broad"
+        assert len(json_text(exp["result"]).encode()) <= MAX_BYTES
+
+        exp_focused = InvestigationSession(root, inv).call(
+            "explore_behavior",
+            {
+                "question": "How does create_session build headers?",
+                "symbol_ids": [item["symbol_id"]],
+            },
+        )
+        assert exp_focused["ok"], exp_focused
+        assert exp_focused["result"]["mode"] == "focused"
+        assert len(json_text(exp_focused["result"]).encode()) <= FOCUSED_MAX_BYTES
+        win_text = "\n".join(
+            row["text"]
+            for w in exp_focused["result"]["windows"]
+            for row in w["lines"]
+        )
+        assert "build_headers(self.token)" in win_text
+
+        exp_scoped = session.call(
+            "explore_behavior",
+            {
+                "question": "How are auth headers built?",
+                "path": "src/pkg/auth.py",
+            },
+        )
+        assert exp_scoped["ok"], exp_scoped
+        assert exp_scoped["result"]["mode"] == "focused"
+        assert len(json_text(exp_scoped["result"]).encode()) <= FOCUSED_MAX_BYTES
+
+        # 5. Second explore_behavior in same session auto-switches to focused mode,
+        # deduplicates already-shown lines, and emits follow_up_hint on broad first call.
+        assert "follow_up_hint" in exp["result"]
+        assert "E#" in exp["result"]["follow_up_hint"]
+        exp_followup = session.call(
+            "explore_behavior",
+            {
+                "question": "What does Client.submit do with payload?",
+                "keywords": ["submit", "payload"],
+            },
+        )
+        assert exp_followup["ok"], exp_followup
+        assert exp_followup["result"]["mode"] == "focused"
+        assert len(json_text(exp_followup["result"]).encode()) <= FOCUSED_MAX_BYTES
+        first_lines = {
+            (w["path"], row["line"])
+            for w in exp["result"]["windows"]
+            for row in w["lines"]
+        }
+        followup_lines = {
+            (w["path"], row["line"])
+            for w in exp_followup["result"]["windows"]
+            for row in w["lines"]
+        }
+        assert not (first_lines & followup_lines), "follow-up explore should skip already-shown lines"
+
+
+def test_explore_behavior_caps_same_basename_window_slots(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.index import build
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_same_basename"
+    for sub in ("a", "b", "c", "d"):
+        p = repo / "pkg" / sub
+        p.mkdir(parents=True)
+        (p / "base_registry.py").write_text(
+            f"class BaseRegistry_{sub}:\n    def register(self, item):\n        return ('{sub}', item)\n",
+            encoding="utf-8",
+        )
+    (repo / "pkg" / "parser.py").write_text(
+        "def parse_registry_config(raw):\n    return {'parsed': raw}\n",
+        encoding="utf-8",
+    )
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with closing(Investigation(root, snap)) as inv:
+        res = inv.explore_behavior(
+            "How do BaseRegistry and parser handle registry config?",
+            keywords=["BaseRegistry", "register", "parser"],
+        )
+        win_files = {w["path"] for w in res["windows"]}
+        same_base = [p for p in win_files if p.endswith("/base_registry.py")]
+        assert len(same_base) <= 2, f"Expected <=2 base_registry.py slots, got {same_base}"
+        assert "pkg/parser.py" in win_files, f"Expected pkg/parser.py in {win_files}"
+
+
+def test_explore_behavior_local_map_sibling_classes_and_coupled_families(tmp_path):
+    from contextlib import closing
+
+    from repoagent.graph_v3.explore import MAX_BYTES
+    from repoagent.graph_v3.index import build, json_text
+    from repoagent.graph_v3.source import prepare
+    from repoagent.graph_v3.tools import Investigation
+
+    repo = tmp_path / "repo_local_map"
+    (repo / "src" / "pkg").mkdir(parents=True)
+    (repo / "tests").mkdir(parents=True)
+    (repo / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    # Large multi-class file where FarSibling sits >200 lines away from SectionReader
+    filler = "\n".join(f"    # pad line {i}" for i in range(210))
+    (repo / "src" / "pkg" / "config.py").write_text(
+        "class SetenvDict:\n"
+        "    def resolve(self, key):\n"
+        "        return key\n\n"
+        "class PaddingHelper:\n"
+        f"{filler}\n"
+        "    def noop(self):\n"
+        "        return None\n\n"
+        "class SectionReader:\n"
+        "    def expand_value(self, raw):\n"
+        "        return raw.strip()\n",
+        encoding="utf-8",
+    )
+    # Coupled inheritance family: Client -> BaseSolver <- (StructuredSolver, UnstructuredSolver)
+    (repo / "src" / "pkg" / "solver.py").write_text(
+        "class BaseSolver:\n"
+        "    def sample(self):\n"
+        "        return []\n\n"
+        "class StructuredSolver(BaseSolver):\n"
+        "    pass\n\n"
+        "class UnstructuredSolver(BaseSolver):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "client.py").write_text(
+        "from pkg.solver import StructuredSolver, UnstructuredSolver\n\n"
+        "class Client:\n"
+        "    def pick(self, structured=True):\n"
+        "        return StructuredSolver() if structured else UnstructuredSolver()\n",
+        encoding="utf-8",
+    )
+    # Same-name subclasses in distinct modules + a test subclass that must be excluded
+    (repo / "src" / "pkg" / "qpu.py").write_text(
+        "from pkg.client import Client as BaseClient\n\nclass Client(BaseClient):\n    pass\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "hybrid.py").write_text(
+        "from pkg.client import Client as BaseClient\n\nclass Client(BaseClient):\n    pass\n",
+        encoding="utf-8",
+    )
+    (repo / "tests" / "test_client.py").write_text(
+        "from pkg.client import Client\n\nclass MockClient(Client):\n    pass\n",
+        encoding="utf-8",
+    )
+    # Isolated single-function file for zero-noise check
+    (repo / "src" / "pkg" / "qasm.py").write_text(
+        "def serialize_openqasm(op):\n"
+        "    if op == 'MidMeasureMP':\n"
+        "        raise ValueError('unsupported op')\n"
+        "    return str(op)\n",
+        encoding="utf-8",
+    )
+    # Generic exception hierarchy: omitted on non-error queries, included on error queries.
+    (repo / "src" / "pkg" / "errors.py").write_text(
+        "class PkgError(Exception):\n    pass\n\n"
+        "class AuthError(PkgError):\n    pass\n\n"
+        "class RateLimitError(PkgError):\n    pass\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "pkg" / "runner.py").write_text(
+        "from pkg.errors import AuthError, RateLimitError\n\n"
+        "def execute_request(flag):\n"
+        "    if flag == 1:\n"
+        "        raise AuthError('denied')\n"
+        "    if flag == 2:\n"
+        "        raise RateLimitError('slow down')\n"
+        "    return 'ok'\n",
+        encoding="utf-8",
+    )
+
+    git(repo, "init")
+    git(repo, "config", "user.email", "test@example.com")
+    git(repo, "config", "user.name", "Test")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "init")
+
+    root = tmp_path / "data"
+    snap = prepare(root, repo)
+    build(root, snap)
+
+    with closing(Investigation(root, snap)) as inv:
+        # 1. Large multi-class file surfaces distant sibling SetenvDict (>200 lines away).
+        r_cfg = inv.explore_behavior(
+            "How does SectionReader expand_value work?",
+            keywords=["SectionReader", "expand_value"],
+        )
+        assert len(json_text(r_cfg).encode()) <= MAX_BYTES
+        fc = (r_cfg.get("local_map") or {}).get("file_classes") or {}
+        assert "src/pkg/config.py" in fc, r_cfg.get("local_map")
+        assert any(item.startswith("SetenvDict:") for item in fc["src/pkg/config.py"]), fc
+
+        # 2. Hitting Client surfaces both disambiguated Client family (no MockClient) and coupled BaseSolver family.
+        r_cli = inv.explore_behavior(
+            "What is the Client specialization hierarchy and solver selection?",
+            keywords=["Client", "pick"],
+        )
+        assert len(json_text(r_cli).encode()) <= MAX_BYTES
+        fams = (r_cli.get("local_map") or {}).get("coupled_families") or []
+        joined = "\n".join(fams)
+        assert "BaseSolver" in joined and "StructuredSolver" in joined and "UnstructuredSolver" in joined, fams
+        assert "qpu.Client" in joined and "hybrid.Client" in joined, fams
+        assert "MockClient" not in joined, fams
+
+        # 3. Localized single-function query emits no noisy local_map.
+        r_qasm = inv.explore_behavior(
+            "Where is ValueError raised for MidMeasureMP in serialize_openqasm?",
+            keywords=["serialize_openqasm", "MidMeasureMP"],
+            path="src/pkg/qasm.py",
+        )
+        assert "local_map" not in r_qasm, r_qasm.get("local_map")
+
+        # 4. Pure exception hierarchies are suppressed unless the question asks about errors/exceptions.
+        r_run_plain = inv.explore_behavior(
+            "How does execute_request dispatch flag?",
+            keywords=["execute_request"],
+            path="src/pkg/runner.py",
+        )
+        assert "local_map" not in r_run_plain, r_run_plain.get("local_map")
+        r_run_err = inv.explore_behavior(
+            "What exceptions does execute_request raise on failure?",
+            keywords=["execute_request"],
+            path="src/pkg/runner.py",
+        )
+        err_fams = (r_run_err.get("local_map") or {}).get("coupled_families") or []
+        assert any("PkgError" in fam and "AuthError" in fam for fam in err_fams), err_fams
+
+
+
+

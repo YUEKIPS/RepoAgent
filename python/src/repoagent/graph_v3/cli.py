@@ -362,6 +362,11 @@ def parser():
                 default=None,
                 help="Optional per-turn tool-call budget cap (defaults to Limits.max_tool_calls=20)",
             )
+            command.add_argument(
+                "--answer-polish",
+                action="store_true",
+                help="Run one KV-cached self-review polish pass before publishing the final answer",
+            )
             _add_ask_memory_args(command, default_mode="off", default_update="off")
         if name in {"citation", "report"}:
             command.add_argument(
@@ -432,14 +437,18 @@ def _should_attach_memory(command) -> bool:
 
 def _limits_from_command(command):
     max_tools = getattr(command, "max_tool_calls", None)
-    if max_tools is None:
+    polish = bool(getattr(command, "answer_polish", False)) or (
+        os.environ.get("REPOAGENT_ANSWER_POLISH") == "1"
+    )
+    if max_tools is None and not polish:
         return None
     from repoagent.execution.limits import Limits
 
-    return Limits(
-        max_tool_calls=max_tools,
-        max_model_requests=max(20, max_tools),
-    )
+    kwargs = {"answer_polish_enabled": polish}
+    if max_tools is not None:
+        kwargs["max_tool_calls"] = max_tools
+        kwargs["max_model_requests"] = max(20, max_tools)
+    return Limits(**kwargs)
 
 
 def answer_command(command, session, root, adapter, embedder=None):
