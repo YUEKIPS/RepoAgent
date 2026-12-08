@@ -1,3 +1,21 @@
+# v1.3.0（2026-12-08）
+
+分层工具效率升级、缺口感知与局部地图 `local_map`、正文证据清洗、极简务实提示词与 `v8` MemP 正式版（离线 `ruff 0 errors`、`77 passed`，16 仓 30 题同模型 6 路实盘 `TraceScore 69.33` 居首、45 轮配对复测均分 `44.84 / 50, min=39`）：
+
+- **一步内联源码与缺口感知探索（`tools.py` / `explore.py` / `evidence.py`）**：
+  - `find_definitions` 新增 `include_source: bool = False` 参数（精确 `name` / `path+line` 查询生效，`path`-only 大纲自动忽略），按 `≤3 项 / ≤12 KiB/项 / ≤24 KiB` 总预算一步内联可引用 `E#` 源码体、1-hop `relations_summary` 与截断缺口 `omitted_symbols`；
+  - `read_lines` 与 `explore_behavior` 统一输出同文件未读区间/邻近符号的具名缺口 `omitted_symbols`；
+  - `explore_behavior` 新增紧凑聚焦模式（`mode="focused"`：`16 KiB / 4 文件 / 140 行`、单锚点深窗 `80` 行，传 `symbol_ids`/`path` 或同会话二次调用自动切换）、同会话已读行去重（`seen_lines`）与同名文件槽位上限（`MAX_SAME_BASENAME_FILES = 2`）。
+- **查询驱动静态局部地图（`local_map.py`）**：
+  - 在 `explore_behavior` 中围绕已命中核心文件/类实时构建 `local_map`（同文件未读顶层兄弟类 `file_classes` + 1-hop 耦合生产继承家族 `coupled_families`），内置通用异常题门控、`>30` 子类计数折叠、同名子类父目录消歧与尾部字节预算保护。
+- **证据渲染清洗、精简提示词与可选润色（`answer.py` / `prompt_spec.py`）**：
+  - 渲染阶段新增 `_strip_leaked_evidence_ids()`，按整回合可见 `E#` 集合确定性清洗正文外泄的内部编号（支持逗号/斜杠/破折号分隔，保留围栏代码块与普通代码标识如 `E501`）；
+  - 采用极简务实资深工程师人设与 `local_map` 引导（45 轮配对实盘验证：复测单题抖动 `MAD` 降 `30%`、`FilePrec +4.5 pp`、`WCR -39%`、`min=39`）；
+  - 新增可选 1 步 KV-cached 润色通道 `--answer-polish` / `REPOAGENT_ANSWER_POLISH=1`（默认关闭）。
+- **MemP `v8` 提示词对齐与内置种子库升级（`memory/` / `config/memp-global-seed.json`）**：
+  - 同步升级 `BUILD_SYSTEM`、`ADJUST_SYSTEM`、`JUDGE_SYSTEM` 与 `grade_trajectory()` 对齐 `v1.3.0` 工具生态；
+  - 内置全局种子库升级至 50 条 0 泄露 `v8` 记忆（训练仓与 16 评测仓严格零重叠）。
+
 # v1.2.1（2026-12-06）
 
 图谱探索增强、查询性能提速与 Web 流式渲染优化维护版（离线 `70 passed`，跨 3 个未见仓库 15 题零样本泛化验收 `45.00`）：
